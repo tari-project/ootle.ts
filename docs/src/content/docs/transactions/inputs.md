@@ -18,7 +18,7 @@ builder.withInputs([
 ]);
 ```
 
-When `version` is `null`, `resolveTransaction` queries the provider to fill in the current version before signing.
+When `version` is `null`, `resolveTransaction` queries the provider to fill in the current version before signing. Declaring the same `substate_id` more than once merges the entries in first-seen order (filling in a missing `version` and upgrading a read lock to a write lock); conflicting explicit versions throw `InvalidArgumentError`.
 
 ## WantInput and resolveWantInputs
 

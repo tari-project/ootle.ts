@@ -41,12 +41,16 @@ describe("TransactionBuilder.buildUnsignedTransaction", () => {
     });
   });
 
-  it("returns fresh arrays on each call so callers can mutate without leaking back", () => {
-    const builder = TransactionBuilder.new(TEST_NETWORK, TEST_MAX_EPOCH).dropAllProofsInWorkspace();
+  it("returns fresh arrays and input objects on each call so callers can mutate without leaking back", () => {
+    const builder = TransactionBuilder.new(TEST_NETWORK, TEST_MAX_EPOCH)
+      .addInput({ substate_id: TEST_ACCOUNT_ADDRESS, version: 1, is_write: false })
+      .dropAllProofsInWorkspace();
     const first = builder.buildUnsignedTransaction();
     first.instructions.push("DropAllProofsInWorkspace");
+    first.inputs[0].is_write = true;
     const second = builder.buildUnsignedTransaction();
     expect(second.instructions.length).toBe(1);
+    expect(second.inputs[0].is_write).toBe(false);
   });
 });
 
@@ -283,6 +287,51 @@ describe("TransactionBuilder bulk operations and metadata", () => {
       { substate_id: "component_r", version: null, is_write: false },
       { substate_id: "component_w", version: 2, is_write: true },
     ]);
+  });
+
+  it("addInput and withInputs merge duplicate substate_id declarations in first-seen order without mutating snapshots", () => {
+    const firstId = "component_" + "11".repeat(32);
+    const secondId = "component_" + "22".repeat(32);
+    const builder = TransactionBuilder.new(TEST_NETWORK, TEST_MAX_EPOCH)
+      .addInput({ substate_id: firstId, version: null, is_write: false })
+      .addInput({ substate_id: secondId, version: 7, is_write: true });
+    const snapshot = builder.buildUnsignedTransaction();
+
+    const merged = builder
+      .withInputs([
+        { substate_id: secondId, version: null, is_write: false },
+        { substate_id: firstId, version: 4, is_write: true },
+      ])
+      .buildUnsignedTransaction();
+
+    expect(merged.inputs).toEqual([
+      { substate_id: firstId, version: 4, is_write: true },
+      { substate_id: secondId, version: 7, is_write: true },
+    ]);
+    expect(snapshot.inputs).toEqual([
+      { substate_id: firstId, version: null, is_write: false },
+      { substate_id: secondId, version: 7, is_write: true },
+    ]);
+  });
+
+  it("addInput and withInputs throw InvalidArgumentError on conflicting explicit versions without mutating builder state", () => {
+    const idA = "component_" + "aa".repeat(32);
+    const idB = "component_" + "bb".repeat(32);
+    const builder = TransactionBuilder.new(TEST_NETWORK, TEST_MAX_EPOCH).addInput({
+      substate_id: idA,
+      version: 2,
+      is_write: false,
+    });
+
+    expect(() => builder.addInput({ substate_id: idA, version: 3, is_write: true })).toThrow(InvalidArgumentError);
+    expect(() =>
+      builder.withInputs([
+        { substate_id: idB, version: 1, is_write: false },
+        { substate_id: idB, version: 2, is_write: true },
+      ]),
+    ).toThrow(InvalidArgumentError);
+
+    expect(builder.buildUnsignedTransaction().inputs).toEqual([{ substate_id: idA, version: 2, is_write: false }]);
   });
 
   it("dropAllProofsInWorkspace emits the bare-string instruction (not an object)", () => {

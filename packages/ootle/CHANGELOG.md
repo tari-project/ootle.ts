@@ -2,6 +2,17 @@
 
 All notable changes to `@tari-project/ootle` are documented here.
 
+## Unreleased
+
+### Fixed
+
+- `TransactionBuilder.addInput`, `withInputs` and `withUnsignedTransaction` now merge duplicate `substate_id`
+  declarations in first-seen order (filling in a missing `version` and upgrading a read lock to a write lock)
+  instead of emitting duplicate entries that WASM signing and the engine reject, and throw
+  `InvalidArgumentError` on conflicting explicit versions without mutating snapshots or adopted inputs.
+- `StealthTransfer.prepare()` now upgrades pre-declared read-only inputs for the revealed source account, its
+  vaults and spent stealth UTXOs to write locks while preserving any explicit versions.
+
 ## 0.23.0
 
 ### Changed
