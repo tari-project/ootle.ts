@@ -403,6 +403,45 @@ describe("StealthTransfer.prepare", () => {
     expect(deduped.unsignedTx.inputs.filter((i) => i.substate_id === RESOURCE)).toHaveLength(1);
   });
 
+  it("upgrades pre-declared read-only account, vault, and stealth UTXO inputs to write locks while preserving explicit versions", async () => {
+    const crypto = new FakeStealthCrypto();
+    const vaultA = "vault_" + "11".repeat(32);
+    const commitment = fromHexStrLocal("cc".repeat(32));
+    const utxoId = `utxo_${"a".repeat(64)}_${"cc".repeat(32)}`;
+    const componentState = {
+      vaults: [{ "@cbor": "tag", tag: 132, value: { "@cbor": "bytes", hex: "11".repeat(32) } }],
+    };
+    const provider = stubProvider({
+      getSubstate: vi.fn(async () => ({
+        address: ACCOUNT,
+        version: 0,
+        state: { up: { substate: encodeForTest({ Component: { body: { state: componentState } } }) } },
+        created_by_transaction: "",
+      })) as unknown as Provider["getSubstate"],
+    });
+
+    const spec = await new StealthTransfer(provider, RESOURCE, crypto)
+      .withBuilder((b) =>
+        b.withInputs([
+          { substate_id: RESOURCE, version: 3, is_write: true },
+          { substate_id: ACCOUNT, version: 5, is_write: false },
+          { substate_id: vaultA, version: 6, is_write: false },
+          { substate_id: utxoId, version: 7, is_write: false },
+        ]),
+      )
+      .spendRevealedInput(ACCOUNT, 500n)
+      .spendStealthInput(ACCOUNT, commitment)
+      .toStealthOutput(createOutput({ destination: DESTINATION, amount: 1000n, resourceAddress: RESOURCE }))
+      .prepare();
+
+    expect(spec.unsignedTx.inputs).toEqual([
+      { substate_id: RESOURCE, version: 3, is_write: true },
+      { substate_id: ACCOUNT, version: 5, is_write: true },
+      { substate_id: vaultA, version: 6, is_write: true },
+      { substate_id: utxoId, version: 7, is_write: true },
+    ]);
+  });
+
   it("does not declare TARI_RESOURCE_ADDRESS as a redundant tx input", async () => {
     const crypto = new FakeStealthCrypto();
     const provider = stubProvider();

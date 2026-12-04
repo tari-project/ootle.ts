@@ -532,25 +532,11 @@ export class TransactionBuilder {
    */
   public withFeeInstructionsBuilder(builder: (b: TransactionBuilder) => TransactionBuilder): this {
     const inner = builder(new TransactionBuilder(this.unsignedTransaction.network, this.unsignedTransaction.max_epoch));
-    const nextInputs = [...this.unsignedTransaction.inputs];
-    for (const req of inner.unsignedTransaction.inputs) {
-      const idx = nextInputs.findIndex((cur) => cur.substate_id === req.substate_id);
-      if (idx !== -1) {
-        const existing = nextInputs[idx];
-        if (existing.version != null && req.version != null && existing.version !== req.version) {
-          throw new InvalidArgumentError(
-            `withFeeInstructionsBuilder: conflicting versions for input ${req.substate_id} (${existing.version} vs ${req.version})`,
-          );
-        }
-        nextInputs[idx] = {
-          ...existing,
-          version: existing.version ?? req.version,
-          is_write: existing.is_write || req.is_write,
-        };
-      } else {
-        nextInputs.push(req);
-      }
-    }
+    const nextInputs = mergeInputs(
+      this.unsignedTransaction.inputs,
+      inner.unsignedTransaction.inputs,
+      "withFeeInstructionsBuilder",
+    );
     const blobOffset = this.unsignedTransaction.blobs.length;
     this.unsignedTransaction.blobs.push(...inner.unsignedTransaction.blobs);
     this.unsignedTransaction.fee_instructions = inner.unsignedTransaction.instructions.map((instr) =>
@@ -568,15 +554,28 @@ export class TransactionBuilder {
    * write — the conservative default: over-declaring locks more than needed, whereas writing to
    * an input declared read aborts the transaction. Pass `is_write: false` for inputs the
    * transaction only reads, so they take a read lock that admits concurrent readers.
+   *
+   * Declaring the same `substate_id` again merges into the existing entry in place of adding a
+   * duplicate (which the WASM signing boundary and the engine reject): its original position is
+   * kept, a missing `version` is filled in, and a read lock is upgraded to a write lock.
+   *
+   * @throws {InvalidArgumentError} if an earlier declaration for the same `substate_id` carries
+   *   a different explicit (non-null) `version`.
    */
   public addInput(input: SubstateRequirement | InputDeclaration): this {
-    this.unsignedTransaction.inputs.push(toInputDeclaration(input));
+    this.unsignedTransaction.inputs = mergeInputs(this.unsignedTransaction.inputs, [input], "addInput");
     return this;
   }
 
-  /** Declare several transaction inputs; see {@link addInput} for the `is_write` default. */
+  /**
+   * Declare several transaction inputs; see {@link addInput} for the `is_write` default and
+   * duplicate `substate_id` merging.
+   *
+   * @throws {InvalidArgumentError} if two declarations for the same `substate_id` carry
+   *   different explicit (non-null) versions.
+   */
   public withInputs(inputs: Array<SubstateRequirement | InputDeclaration>): this {
-    this.unsignedTransaction.inputs.push(...inputs.map(toInputDeclaration));
+    this.unsignedTransaction.inputs = mergeInputs(this.unsignedTransaction.inputs, inputs, "withInputs");
     return this;
   }
 
@@ -656,6 +655,10 @@ export class TransactionBuilder {
    * already serialized or signed makes the two sides disagree — surfacing only at submit
    * time as the opaque engine error `"Transaction has one or more invalid signature(s)"`.
    * This mirrors the copy {@link buildUnsignedTransaction} makes on the way out.
+   *
+   * @throws {InvalidArgumentError} if `max_epoch` or `min_epoch` is invalid, `min_epoch`
+   *   exceeds `max_epoch`, or `inputs` declares conflicting explicit versions for the same
+   *   `substate_id`.
    */
   public withUnsignedTransaction(unsignedTransaction: UnsignedTransactionV1): this {
     // `blobs` and `nonce` are required on the binding type but may still be absent on a
@@ -672,11 +675,12 @@ export class TransactionBuilder {
         `withUnsignedTransaction: min_epoch (${minEpoch}) must not exceed max_epoch (${maxEpoch})`,
       );
     }
+    const inputs = mergeInputs([], unsignedTransaction.inputs, "withUnsignedTransaction");
     this.unsignedTransaction = {
       ...unsignedTransaction,
       instructions: [...unsignedTransaction.instructions],
       fee_instructions: [...unsignedTransaction.fee_instructions],
-      inputs: [...unsignedTransaction.inputs],
+      inputs,
       blobs: [...(unsignedTransaction.blobs ?? [])],
       nonce: unsignedTransaction.nonce ?? 0,
       min_epoch: minEpoch,
@@ -723,7 +727,7 @@ export class TransactionBuilder {
       ...this.unsignedTransaction,
       instructions: [...this.unsignedTransaction.instructions],
       fee_instructions: [...this.unsignedTransaction.fee_instructions],
-      inputs: [...this.unsignedTransaction.inputs],
+      inputs: this.unsignedTransaction.inputs.map((input) => ({ ...input })),
       blobs: [...this.unsignedTransaction.blobs],
     };
   }
@@ -772,4 +776,44 @@ function toInputDeclaration(input: SubstateRequirement | InputDeclaration): Inpu
     version: input.version,
     is_write: "is_write" in input ? input.is_write : true,
   };
+}
+
+/**
+ * Merge `incomingInputs` into a copy of `existingInputs`, keyed by `substate_id` in first-seen order.
+ *
+ * The Rust wire type (`UnsignedTransactionV1.inputs`) is a duplicate-free set, so WASM signing and the
+ * engine reject any transaction JSON that repeats a `substate_id`. A repeated `substate_id` keeps its
+ * original position (the signing preimage depends on input order), fills in a missing `version`, and
+ * upgrades a read lock to a write lock, replacing the element with a fresh object so snapshots and
+ * adopted transactions are never mutated in place.
+ *
+ * @throws {InvalidArgumentError} if two declarations for the same `substate_id` carry different
+ *   explicit (non-null) versions.
+ */
+function mergeInputs(
+  existingInputs: InputDeclaration[],
+  incomingInputs: Array<SubstateRequirement | InputDeclaration>,
+  caller: string,
+): InputDeclaration[] {
+  const next = [...existingInputs];
+  for (const raw of incomingInputs) {
+    const req = toInputDeclaration(raw);
+    const idx = next.findIndex((cur) => cur.substate_id === req.substate_id);
+    if (idx !== -1) {
+      const existing = next[idx];
+      if (existing.version != null && req.version != null && existing.version !== req.version) {
+        throw new InvalidArgumentError(
+          `${caller}: conflicting versions for input ${req.substate_id} (${existing.version} vs ${req.version})`,
+        );
+      }
+      next[idx] = {
+        substate_id: existing.substate_id,
+        version: existing.version ?? req.version,
+        is_write: existing.is_write || req.is_write,
+      };
+    } else {
+      next.push(req);
+    }
+  }
+  return next;
 }

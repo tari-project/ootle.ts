@@ -9,6 +9,8 @@
 import { transactionBody, transactionSchemaVersion } from "@tari-project/ootle-ts-bindings";
 import { sealTransaction as wasmSealTransaction } from "@tari-project/ootle-wasm";
 import { describe, expect, it } from "vitest";
+import { TransactionBuilder } from "./builder";
+import { Network } from "./network";
 import { generateSealKeypair, resolveTransaction, sealTransaction, signTransaction } from "./transaction";
 import { toHexStr } from "./helpers/hex";
 import { SignerError } from "./errors";
@@ -107,6 +109,26 @@ describe("signTransaction (WASM)", () => {
     const sealed = wasmSealTransaction(JSON.stringify(transactionBody(signed.transaction).body), sealKp.secret_key);
     expect(typeof sealed).toBe("string");
     expect(sealed.length).toBeGreaterThan(0);
+  });
+
+  it("merges duplicate substate_id declarations across addInput/withInputs so WASM sign and seal succeed", async () => {
+    const signer = InlineEphemeralSigner.generate();
+    const shared = "component_" + "aa".repeat(32);
+    const other = "component_" + "bb".repeat(32);
+    const tx = TransactionBuilder.new(Network.LocalNet, 100)
+      .addInput({ substate_id: shared, version: null, is_write: false })
+      .addInput({ substate_id: other, version: 2, is_write: false })
+      .withInputs([{ substate_id: shared, version: 5, is_write: true }])
+      .buildUnsignedTransaction();
+
+    const signed = await signTransaction([signer], tx);
+    const envelope = sealTransaction(signed);
+
+    expect(envelope.length).toBeGreaterThan(0);
+    expect(transactionBody(signed.transaction).body.transaction.inputs).toEqual([
+      { substate_id: shared, version: 5, is_write: true },
+      { substate_id: other, version: 2, is_write: false },
+    ]);
   });
 });
 

@@ -111,6 +111,37 @@ describe("withUnsignedTransaction — copy on adopt", () => {
     expect(adopted.inputs).toEqual([{ substate_id: TEST_ACCOUNT_ADDRESS, version: null, is_write: false }]);
   });
 
+  it("copies adopted input objects and merges duplicate substate_id entries on adopt", () => {
+    const inputObj = { substate_id: TEST_ACCOUNT_ADDRESS, version: null as number | null, is_write: false };
+    const adopted: UnsignedTransactionV1 = {
+      ...TransactionBuilder.new(TEST_NETWORK, TEST_MAX_EPOCH).buildUnsignedTransaction(),
+      inputs: [inputObj, { substate_id: TEST_ACCOUNT_ADDRESS, version: 4, is_write: true }],
+    };
+
+    const builder = TransactionBuilder.new(TEST_NETWORK, TEST_MAX_EPOCH).withUnsignedTransaction(adopted);
+    inputObj.version = 99;
+
+    expect(builder.buildUnsignedTransaction().inputs).toEqual([
+      { substate_id: TEST_ACCOUNT_ADDRESS, version: 4, is_write: true },
+    ]);
+  });
+
+  it("rejects conflicting explicit input versions in an adopted transaction without altering builder state", () => {
+    const builder = TransactionBuilder.new(TEST_NETWORK, TEST_MAX_EPOCH)
+      .callFunction({ templateAddress: TEMPLATE_ADDRESS, functionName: "new" }, [])
+      .saveVar("kept");
+    const conflicting: UnsignedTransactionV1 = {
+      ...TransactionBuilder.new(TEST_NETWORK, TEST_MAX_EPOCH).buildUnsignedTransaction(),
+      inputs: [
+        { substate_id: TEST_ACCOUNT_ADDRESS, version: 1, is_write: false },
+        { substate_id: TEST_ACCOUNT_ADDRESS, version: 2, is_write: true },
+      ],
+    };
+
+    expect(() => builder.withUnsignedTransaction(conflicting)).toThrow(/conflicting versions/);
+    expect(builder.resolveWorkspaceOffsetId("kept")).toEqual({ id: 0, offset: null });
+  });
+
   it("keeps a serialized snapshot of the adopted transaction valid (the co-signing flow)", () => {
     // The failure this guards: a co-signer serializes `adopted`, the local builder keeps
     // building, and the two sides now hash different transactions.
