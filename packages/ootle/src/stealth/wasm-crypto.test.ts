@@ -5,8 +5,16 @@
 // `@tari-project/ootle-wasm`, so these exercise the actual 0.38 crypto, not a fake.
 // Pure-logic / fake-provider tests live in ../test/fake-crypto.test.ts (no WASM needed).
 
-import { describe, expect, it } from "vitest";
-import { generateOotleSecretKey, ootlePublicKeyFromSecretKey, generateOotleAddress } from "@tari-project/ootle-wasm";
+import { describe, expect, it, vi } from "vitest";
+import {
+  DecryptedOutputResult,
+  ParsedOotleAddress,
+  SchnorrSignatureResult,
+  StealthOutputsResult,
+  generateOotleSecretKey,
+  ootlePublicKeyFromSecretKey,
+  generateOotleAddress,
+} from "@tari-project/ootle-wasm";
 import { InvalidArgumentError } from "../errors";
 import { fromHexStr } from "../helpers/hex";
 import { Network } from "../network";
@@ -265,5 +273,39 @@ describe("WasmStealthCrypto viewable-balance transfers & input guards", () => {
     await expect(crypto.generateOutputsStatement([makeOutput(address)], { amount: -5n, receiver })).rejects.toThrow(
       InvalidArgumentError,
     );
+  });
+
+  it("deterministically frees WASM result handles across output generation, balance proofs, and unblinding", async () => {
+    const addrFree = vi.spyOn(ParsedOotleAddress.prototype, "free");
+    const outFree = vi.spyOn(StealthOutputsResult.prototype, "free");
+    const sigFree = vi.spyOn(SchnorrSignatureResult.prototype, "free");
+    const decFree = vi.spyOn(DecryptedOutputResult.prototype, "free");
+    try {
+      const crypto = new WasmStealthCrypto(Network.LocalNet);
+      const recipient = makeRecipient();
+      const { statement: outStmt, outputMask } = await crypto.generateOutputsStatement(
+        [makeOutput(recipient.address, 500n)],
+        null,
+      );
+      const inStmt = await crypto.buildInputsStatement([], 500n);
+      await signBalanceProof(crypto, Mask.zero(), outputMask, inStmt, outStmt);
+
+      const parsed = outStmt.parsed() as {
+        outputs: { output: { commitment: string; sender_public_nonce: string; encrypted_data: string } }[];
+      };
+      const out = parsed.outputs[0].output;
+      const aeadKey = await crypto.deriveAeadKey(recipient.viewSecret, fromHexStr(out.sender_public_nonce));
+      await crypto.unblindOutput(fromHexStr(out.commitment), fromHexStr(out.encrypted_data), aeadKey, false);
+
+      expect(addrFree).toHaveBeenCalledTimes(1);
+      expect(outFree).toHaveBeenCalledTimes(1);
+      expect(sigFree).toHaveBeenCalledTimes(1);
+      expect(decFree).toHaveBeenCalledTimes(1);
+    } finally {
+      addrFree.mockRestore();
+      outFree.mockRestore();
+      sigFree.mockRestore();
+      decFree.mockRestore();
+    }
   });
 });

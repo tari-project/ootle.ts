@@ -6,9 +6,9 @@
 // `SecretKeyWallet.signTransaction` — these tests assert that contract end-to-
 // end with real WASM in the loop.
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { InvalidArgumentError, TransactionBuilder, fromHexStr, toHexStr } from "@tari-project/ootle";
-import { generateKeypair } from "@tari-project/ootle-wasm";
+import { KeypairResult, generateKeypair } from "@tari-project/ootle-wasm";
 import { EphemeralKeySigner } from "./ephemeral-key-signer";
 import { TEST_MAX_EPOCH, TEST_NETWORK } from "./test/fixtures";
 
@@ -34,6 +34,16 @@ describe("EphemeralKeySigner.generate", () => {
     const a = EphemeralKeySigner.generate(TEST_NETWORK);
     const b = EphemeralKeySigner.generate(TEST_NETWORK);
     expect(toHexStr(await a.getPublicKey())).not.toBe(toHexStr(await b.getPublicKey()));
+  });
+
+  it("deterministically frees both generated WASM KeypairResult handles on construction", () => {
+    const freeSpy = vi.spyOn(KeypairResult.prototype, "free");
+    try {
+      EphemeralKeySigner.generate(TEST_NETWORK);
+      expect(freeSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      freeSpy.mockRestore();
+    }
   });
 });
 

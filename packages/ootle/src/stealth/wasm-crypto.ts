@@ -133,12 +133,17 @@ export class WasmStealthCrypto implements StealthCryptoProvider {
       revealedReceiver = revealedOutput.receiver;
     }
     const result = generateStealthOutputsStatement(witnessesJson, revealedAmount, revealedReceiver);
-    assertByteLength(result.aggregated_output_mask, SCALAR_LENGTH, "StealthOutputsResult.aggregated_output_mask");
+    try {
+      const aggregatedOutputMask = result.aggregated_output_mask;
+      assertByteLength(aggregatedOutputMask, SCALAR_LENGTH, "StealthOutputsResult.aggregated_output_mask");
 
-    return {
-      statement: StealthOutputsStatement.fromJSON(result.statement_json, resourceViewKey),
-      outputMask: Mask.fromBytes(result.aggregated_output_mask),
-    };
+      return {
+        statement: StealthOutputsStatement.fromJSON(result.statement_json, resourceViewKey),
+        outputMask: Mask.fromBytes(aggregatedOutputMask),
+      };
+    } finally {
+      result.free();
+    }
   }
 
   /** Build a single output witness JSON via WASM, mapping an {@link Output} spec. */
@@ -146,32 +151,36 @@ export class WasmStealthCrypto implements StealthCryptoProvider {
     // The destination is an Ootle account address; recover its account + view public
     // keys for the witness.
     const parsed = parseOotleAddress(spec.destination);
-    if (parsed.network !== this.network) {
-      throw new InvalidArgumentError(
-        `destination address network (0x${parsed.network.toString(16)}) does not match WasmStealthCrypto network (0x${this.network.toString(16)})`,
+    try {
+      if (parsed.network !== this.network) {
+        throw new InvalidArgumentError(
+          `destination address network (0x${parsed.network.toString(16)}) does not match WasmStealthCrypto network (0x${this.network.toString(16)})`,
+        );
+      }
+
+      // `payTo` defaults (in `createOutput`) to `{ StealthPublicKey: {} }`; the WASM takes
+      // `pay_to_json = null` for that default one-time stealth spend key. Only serialise a
+      // non-default spend condition.
+      const payToJson = isDefaultPayTo(spec.payTo) ? null : JSON.stringify(spec.payTo);
+      const memoJson = spec.memo !== undefined ? JSON.stringify(spec.memo) : null;
+      // `resourceViewKey` is passed through verbatim; a non-null value makes
+      // `generateStealthOutputsStatement` emit the ElGamal viewable-balance proof.
+      const resourceViewKey = spec.resourceViewKey ?? null;
+
+      return createStealthOutputWitness(
+        this.network,
+        parsed.owner_key,
+        parsed.view_key,
+        spec.amount,
+        spec.resourceAddress,
+        resourceViewKey,
+        memoJson,
+        payToJson,
+        spec.minimumValuePromise,
       );
+    } finally {
+      parsed.free();
     }
-
-    // `payTo` defaults (in `createOutput`) to `{ StealthPublicKey: {} }`; the WASM takes
-    // `pay_to_json = null` for that default one-time stealth spend key. Only serialise a
-    // non-default spend condition.
-    const payToJson = isDefaultPayTo(spec.payTo) ? null : JSON.stringify(spec.payTo);
-    const memoJson = spec.memo !== undefined ? JSON.stringify(spec.memo) : null;
-    // `resourceViewKey` is passed through verbatim; a non-null value makes
-    // `generateStealthOutputsStatement` emit the ElGamal viewable-balance proof.
-    const resourceViewKey = spec.resourceViewKey ?? null;
-
-    return createStealthOutputWitness(
-      this.network,
-      parsed.owner_key,
-      parsed.view_key,
-      spec.amount,
-      spec.resourceAddress,
-      resourceViewKey,
-      memoJson,
-      payToJson,
-      spec.minimumValuePromise,
-    );
   }
 
   public async buildInputsStatement(inputs: StealthInput[], revealedAmount: bigint): Promise<StealthInputsStatement> {
@@ -197,11 +206,17 @@ export class WasmStealthCrypto implements StealthCryptoProvider {
       outputsStatementJson,
       NO_COVENANT_CLAIMS,
     );
-    // Validate at the wrapper boundary — silent truncation produces invalid on-chain
-    // signatures. The BalanceProofSignature constructor also enforces these.
-    assertByteLength(result.public_nonce, SCALAR_LENGTH, "balance proof public_nonce");
-    assertByteLength(result.signature, SCALAR_LENGTH, "balance proof signature");
-    return new BalanceProofSignature(result.public_nonce, result.signature);
+    try {
+      // Validate at the wrapper boundary — silent truncation produces invalid on-chain
+      // signatures. The BalanceProofSignature constructor also enforces these.
+      const publicNonce = result.public_nonce;
+      const signature = result.signature;
+      assertByteLength(publicNonce, SCALAR_LENGTH, "balance proof public_nonce");
+      assertByteLength(signature, SCALAR_LENGTH, "balance proof signature");
+      return new BalanceProofSignature(publicNonce, signature);
+    } finally {
+      result.free();
+    }
   }
 
   public async validateBalanceProofSignature(
@@ -236,11 +251,15 @@ export class WasmStealthCrypto implements StealthCryptoProvider {
     assertByteLength(aeadKey, SCALAR_LENGTH, "unblindOutput aeadKey");
     // Throws on AEAD failure / commitment mismatch ("not owned") — let it propagate.
     const result = wasmUnblindOutput(commitment, encryptedData, aeadKey, skipMemo);
-    return {
-      mask: Mask.fromBytes(result.mask),
-      value: result.value,
-      memo: result.memo_json ?? undefined,
-    };
+    try {
+      return {
+        mask: Mask.fromBytes(result.mask),
+        value: result.value,
+        memo: result.memo_json ?? undefined,
+      };
+    } finally {
+      result.free();
+    }
   }
 
   public async aggregateInputMasks(masks: Mask[]): Promise<Mask> {

@@ -29,11 +29,115 @@ export function base64ToBytes(s: string): Uint8Array<ArrayBuffer> {
   return Uint8Array.from(binary, (c) => c.charCodeAt(0));
 }
 
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function asByteArray(value: unknown): Uint8Array | null {
+  if (value instanceof ArrayBuffer) {
+    return new Uint8Array(value);
+  }
+  if (ArrayBuffer.isView(value)) {
+    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  }
+  return null;
+}
+
+/**
+ * Convert a browser `Credential` (`PublicKeyCredential`) into a JSON-serializable object
+ * matching `webauthn-rs`'s `PublicKeyCredential` / `RegisterPublicKeyCredential` shapes.
+ *
+ * Browsers without WebAuthn Level-3 `PublicKeyCredential.prototype.toJSON()` expose `rawId`
+ * and `response.*` (`clientDataJSON`, `attestationObject`, `authenticatorData`, `signature`,
+ * `userHandle`) via non-enumerable DOM prototype getters returning `ArrayBuffer`s, which plain
+ * `JSON.stringify` serializes as `{}`.
+ */
+function serializePublicKeyCredential(credential: Credential): object {
+  const candidate = credential as unknown as {
+    id?: unknown;
+    rawId?: unknown;
+    type?: unknown;
+    authenticatorAttachment?: unknown;
+    response?: Record<string, unknown>;
+    toJSON?: () => object;
+    getClientExtensionResults?: () => Record<string, unknown>;
+  };
+
+  if (typeof candidate.toJSON === "function") {
+    return candidate.toJSON();
+  }
+
+  const rawIdBytes = asByteArray(candidate.rawId);
+  if (rawIdBytes === null || typeof candidate.response !== "object" || candidate.response === null) {
+    return credential as unknown as object;
+  }
+
+  const id = typeof candidate.id === "string" && candidate.id.length > 0 ? candidate.id : bytesToBase64Url(rawIdBytes);
+  const type = typeof candidate.type === "string" ? candidate.type : "public-key";
+  const resp = candidate.response;
+  const clientDataBytes = asByteArray(resp.clientDataJSON);
+  const attestationBytes = asByteArray(resp.attestationObject);
+  const extensionResults =
+    typeof candidate.getClientExtensionResults === "function" ? candidate.getClientExtensionResults() : {};
+
+  if (attestationBytes !== null) {
+    const getTransports = resp.getTransports as (() => string[]) | undefined;
+    const transports = typeof getTransports === "function" ? getTransports.call(resp) : undefined;
+    return {
+      id,
+      rawId: bytesToBase64Url(rawIdBytes),
+      type,
+      ...(typeof candidate.authenticatorAttachment === "string"
+        ? { authenticatorAttachment: candidate.authenticatorAttachment }
+        : {}),
+      response: {
+        attestationObject: bytesToBase64Url(attestationBytes),
+        ...(clientDataBytes !== null ? { clientDataJSON: bytesToBase64Url(clientDataBytes) } : {}),
+        ...(Array.isArray(transports) ? { transports } : {}),
+      },
+      extensions: extensionResults,
+    };
+  }
+
+  const authenticatorDataBytes = asByteArray(resp.authenticatorData);
+  const signatureBytes = asByteArray(resp.signature);
+  const userHandleBytes = asByteArray(resp.userHandle);
+
+  return {
+    id,
+    rawId: bytesToBase64Url(rawIdBytes),
+    type,
+    ...(typeof candidate.authenticatorAttachment === "string"
+      ? { authenticatorAttachment: candidate.authenticatorAttachment }
+      : {}),
+    response: {
+      ...(authenticatorDataBytes !== null ? { authenticatorData: bytesToBase64Url(authenticatorDataBytes) } : {}),
+      ...(clientDataBytes !== null ? { clientDataJSON: bytesToBase64Url(clientDataBytes) } : {}),
+      ...(signatureBytes !== null ? { signature: bytesToBase64Url(signatureBytes) } : {}),
+      userHandle: userHandleBytes !== null ? bytesToBase64Url(userHandleBytes) : null,
+    },
+    clientExtensionResults: extensionResults,
+  };
+}
+
+interface WebAuthnCredentialDescriptor {
+  id: string;
+  type: PublicKeyCredentialType;
+  transports?: AuthenticatorTransport[];
+}
+
 /** Shape of the challenge object returned by `webauthn.auth_start`. */
 interface WebAuthnAuthChallenge {
   publicKey: {
     challenge: string;
-    allowCredentials?: { id: string; type: PublicKeyCredentialType }[];
+    rpId?: string;
+    timeout?: number;
+    userVerification?: UserVerificationRequirement;
+    allowCredentials?: WebAuthnCredentialDescriptor[];
   };
 }
 
@@ -41,7 +145,10 @@ interface WebAuthnAuthChallenge {
 interface WebAuthnPublicKeyOptions {
   challenge: string;
   rp?: { name?: string; id?: string };
+  user?: { id?: string; name?: string; displayName?: string };
   pubKeyCredParams?: PublicKeyCredentialParameters[];
+  timeout?: number;
+  excludeCredentials?: WebAuthnCredentialDescriptor[];
 }
 
 export interface AuthOptions {
@@ -135,17 +242,19 @@ async function webauthnLogin(client: WalletDaemonClient, permissions: Permission
   const { publicKey } = challengeResponse;
 
   const challenge = base64ToBytes(publicKey.challenge);
-  const allowCredentials = (publicKey.allowCredentials ?? []).map((cred) => ({
+  const allowCredentials: PublicKeyCredentialDescriptor[] = (publicKey.allowCredentials ?? []).map((cred) => ({
     id: base64ToBytes(cred.id),
     type: cred.type,
+    ...(Array.isArray(cred.transports) ? { transports: cred.transports } : {}),
   }));
 
   const credential = await navigator.credentials.get({
     publicKey: {
       challenge,
+      ...(publicKey.rpId !== undefined ? { rpId: publicKey.rpId } : {}),
       allowCredentials,
-      timeout: 60000,
-      userVerification: "required",
+      timeout: publicKey.timeout ?? 60000,
+      userVerification: publicKey.userVerification ?? "required",
     },
   });
 
@@ -156,7 +265,7 @@ async function webauthnLogin(client: WalletDaemonClient, permissions: Permission
   return client.authRequest(permissions, {
     WebAuthN: {
       session_id: startResponse.session_id,
-      credential,
+      credential: serializePublicKeyCredential(credential),
     },
   });
 }
@@ -180,10 +289,10 @@ async function webauthnRegister(
         "to `<base_path>/setup_token`).",
     );
   }
-  const userId = new TextEncoder().encode(appName);
-  if (userId.length > MAX_WEBAUTHN_USER_ID_BYTES) {
+  const fallbackUserId = new TextEncoder().encode(appName);
+  if (fallbackUserId.length > MAX_WEBAUTHN_USER_ID_BYTES) {
     throw new SignerError(
-      `appName is ${userId.length} bytes in UTF-8, but a WebAuthn user.id is limited to ` +
+      `appName is ${fallbackUserId.length} bytes in UTF-8, but a WebAuthn user.id is limited to ` +
         `${MAX_WEBAUTHN_USER_ID_BYTES} bytes`,
     );
   }
@@ -198,6 +307,18 @@ async function webauthnRegister(
     throw new SignerError("WebAuthn registration start: malformed public_key response");
   }
   const challenge = base64ToBytes(serverOptions.challenge);
+  const resolvedUserId = serverOptions.user?.id ? base64ToBytes(serverOptions.user.id) : fallbackUserId;
+  if (resolvedUserId.length > MAX_WEBAUTHN_USER_ID_BYTES) {
+    throw new SignerError(
+      `WebAuthn registration user.id is ${resolvedUserId.length} bytes, exceeding the ` +
+        `${MAX_WEBAUTHN_USER_ID_BYTES}-byte WebAuthn limit`,
+    );
+  }
+  const excludeCredentials: PublicKeyCredentialDescriptor[] = (serverOptions.excludeCredentials ?? []).map((cred) => ({
+    id: base64ToBytes(cred.id),
+    type: cred.type,
+    ...(Array.isArray(cred.transports) ? { transports: cred.transports } : {}),
+  }));
 
   const credential = await navigator.credentials.create({
     publicKey: {
@@ -206,9 +327,9 @@ async function webauthnRegister(
         id: serverOptions.rp?.id ?? globalThis.location?.hostname,
       },
       user: {
-        id: userId,
-        name: appName,
-        displayName: appName,
+        id: resolvedUserId,
+        name: serverOptions.user?.name ?? appName,
+        displayName: serverOptions.user?.displayName ?? appName,
       },
       challenge,
       pubKeyCredParams: serverOptions.pubKeyCredParams ?? [
@@ -216,8 +337,8 @@ async function webauthnRegister(
         { type: "public-key", alg: -7 }, // ES256
         { type: "public-key", alg: -257 }, // RS256
       ],
-      timeout: 60000,
-      excludeCredentials: [],
+      timeout: serverOptions.timeout ?? 60000,
+      excludeCredentials,
       attestation: "none",
       authenticatorSelection: {
         userVerification: "required",
@@ -231,7 +352,7 @@ async function webauthnRegister(
 
   const { token } = await client.webauthnFinishRegistration({
     session_id: startResponse.session_id,
-    credential,
+    credential: serializePublicKeyCredential(credential),
     setup_token: setupToken,
   });
   if (!token) {

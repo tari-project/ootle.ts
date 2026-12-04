@@ -33,7 +33,7 @@ import type { Signer, SignerStealthCrypto } from "../signer";
 import { TransactionBuilder } from "../builder";
 import { encodeForTest } from "../test/encoded";
 import { OotleWallet } from "../wallet";
-import { SignerError, WalletError } from "../errors";
+import { InvalidArgumentError, SignerError, WalletError } from "../errors";
 import { fromHexStr, toHexStr } from "../helpers/hex";
 import { FakeStealthCrypto, sealFakeOutput } from "../test/fake-crypto";
 import { createOutput, Mask } from "./primitives";
@@ -686,5 +686,78 @@ describe("AuthorizedTransfer authorizer set", () => {
     const { tx } = await preparedTransfer();
     await tx.createAuthorizations();
     expect(() => tx.addAuthorizer(generateKeypair().public_key)).toThrow(WalletError);
+  });
+
+  it("isolates getSealPublicKey, addAuthorizer, and getAuthorizerPublicKeys buffers and validates co-signer length", async () => {
+    const { tx } = await preparedTransfer();
+    expect(() => tx.addAuthorizer(new Uint8Array(31))).toThrow(InvalidArgumentError);
+
+    const coSigner = new Uint8Array(generateKeypair().public_key);
+    const expectedCoSignerHex = toHexStr(coSigner);
+    tx.addAuthorizer(coSigner);
+    // Zero caller input buffer before getAuthorizerPublicKeys() fixes the set.
+    coSigner.fill(0);
+
+    const expectedSealHex = toHexStr(tx.getSealPublicKey());
+    tx.getSealPublicKey().fill(0);
+    expect(toHexStr(tx.getSealPublicKey())).toBe(expectedSealHex);
+
+    const firstSet = await tx.getAuthorizerPublicKeys();
+    expect(firstSet.map(toHexStr)).toContain(expectedCoSignerHex);
+    firstSet[0].fill(0xff);
+    firstSet.pop();
+
+    const secondSet = await tx.getAuthorizerPublicKeys();
+    expect(secondSet.map(toHexStr)).toContain(expectedCoSignerHex);
+    expect(secondSet.some((k) => toHexStr(k) === "ff".repeat(32))).toBe(false);
+  });
+
+  it("deduplicates concurrent createAuthorizations() + seal() onto a single one-time signing pass", async () => {
+    signTransactionMock.mockClear();
+    const crypto = new FakeStealthCrypto();
+    const utxoA = await ownedUtxo(crypto, NONCE_A, 600n, MASK_A);
+    const provider = stubProvider({ getStealthUtxo: vi.fn(async () => utxoA) });
+    const spec = await new StealthTransfer(provider, RESOURCE, crypto)
+      .spendStealthInput(ACCOUNT, COMMITMENT_A)
+      .toStealthOutput(createOutput({ destination: DESTINATION, amount: 600n, resourceAddress: RESOURCE }))
+      .prepare();
+
+    const signer = TestSigner.generate(VIEW_SECRET);
+    const stealthSpy = vi.spyOn(signer, "addStealthSignature").mockImplementation(async (json, nonce, seal, ctx) => {
+      await new Promise((r) => setTimeout(r, 15));
+      return TestSigner.prototype.addStealthSignature.call(signer, json, nonce, seal, ctx);
+    });
+    const wallet = walletWith({ addr: ACCOUNT, signer });
+    const tx = await WalletStealthAuthorizer.fromSpec(wallet, spec, { crypto, viewSecret: VIEW_SECRET }).prepare(
+      provider,
+    );
+
+    const [authsA, authsB] = await Promise.all([
+      tx.createAuthorizations(),
+      tx.seal().then(() => tx.createAuthorizations()),
+    ]);
+    expect(stealthSpy).toHaveBeenCalledTimes(1);
+    expect(authsA).toBe(authsB);
+  });
+
+  it("isolates options.viewSecret from caller zeroing and rejects non-32-byte viewSecret with InvalidArgumentError", async () => {
+    const crypto = new FakeStealthCrypto();
+    const utxoA = await ownedUtxo(crypto, NONCE_A, 600n, MASK_A);
+    const provider = stubProvider({ getStealthUtxo: vi.fn(async () => utxoA) });
+    const spec = await new StealthTransfer(provider, RESOURCE, crypto)
+      .spendStealthInput(ACCOUNT, COMMITMENT_A)
+      .toStealthOutput(createOutput({ destination: DESTINATION, amount: 600n, resourceAddress: RESOURCE }))
+      .prepare();
+
+    const wallet = walletWith({ addr: ACCOUNT, signer: TestSigner.generate(VIEW_SECRET) });
+    expect(() => WalletStealthAuthorizer.fromSpec(wallet, spec, { crypto, viewSecret: new Uint8Array(31) })).toThrow(
+      InvalidArgumentError,
+    );
+
+    const callerViewSecret = new Uint8Array(VIEW_SECRET);
+    const authorizer = WalletStealthAuthorizer.fromSpec(wallet, spec, { crypto, viewSecret: callerViewSecret });
+    callerViewSecret.fill(0);
+
+    await expect(authorizer.prepare(provider)).resolves.toBeDefined();
   });
 });
