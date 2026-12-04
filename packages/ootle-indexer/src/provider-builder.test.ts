@@ -48,7 +48,7 @@ describe("ProviderBuilder", () => {
 
     const provider = await ProviderBuilder.new()
       .withNetwork(Network.Esmeralda)
-      .withUrl("http://indexer.internal:18300")
+      .withUrl("  http://indexer.internal:18300  ")
       .connect();
 
     expect(factory).toHaveBeenCalledExactlyOnceWith("http://indexer.internal:18300");
