@@ -117,6 +117,60 @@ describe("openEventStream connection failure", () => {
     const calls = warn.mock.calls.flat().map((arg) => String(arg));
     expect(calls.some((arg) => arg.includes("SSE connection failed: HTTP 503"))).toBe(true);
   });
+
+  it("backs off instead of busy-looping when the SSE stream closes cleanly without yielding events", async () => {
+    vi.useFakeTimers();
+    try {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      let fetches = 0;
+      vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+        fetches++;
+        if (fetches >= 10) {
+          controller.abort();
+        }
+        return new Response("", { status: 200, headers: { "Content-Type": "text/event-stream" } });
+      });
+
+      const controller = new AbortController();
+      const nextPromise = openEventStream("http://localhost:18300/events", controller.signal).next();
+
+      await vi.advanceTimersByTimeAsync(100);
+      expect(fetches).toBe(1);
+      expect(warn).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(fetches).toBe(2);
+
+      controller.abort();
+      expect((await nextPromise).done).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("handles nullish and string rejection values in fetch without throwing TypeError", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(globalThis, "fetch").mockRejectedValueOnce(null).mockRejectedValueOnce("socket hang up");
+
+    vi.useFakeTimers();
+    try {
+      const controller = new AbortController();
+      const nextPromise = openEventStream("http://localhost:18300/events", controller.signal).next();
+
+      await vi.advanceTimersByTimeAsync(100);
+      expect(warn).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(warn).toHaveBeenCalledTimes(2);
+      const messages = warn.mock.calls.flat().map(String);
+      expect(messages.some((m) => m.includes("socket hang up"))).toBe(true);
+
+      controller.abort();
+      expect((await nextPromise).done).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("openEventStream streaming", () => {

@@ -52,6 +52,17 @@ describe("IndexerProvider.connect", () => {
     expect(provider.defaultTransactionTimeoutMs).toBe(5_000);
   });
 
+  it("trims surrounding whitespace on options.url before connecting", async () => {
+    const factory = installClient(defaultStubClient());
+
+    await IndexerProvider.connect({
+      url: "  http://localhost:18300  ",
+      network: Network.LocalNet,
+    });
+
+    expect(factory).toHaveBeenCalledWith("http://localhost:18300");
+  });
+
   it("propagates identityGet failures", async () => {
     const client = defaultStubClient({
       identityGet: vi.fn().mockRejectedValue(new Error("connection refused")),
@@ -325,5 +336,15 @@ describe("IndexerProvider.watchTransactionSSE / stopWatcher", () => {
 
     // Tidy: tear down the new watcher we just started.
     provider.stopWatcher();
+  });
+
+  it("rejects invalid watchTransactionSSE arguments without starting a background watcher", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    installClient(defaultStubClient());
+    const provider = await IndexerProvider.connect({ url: "http://localhost:18300", network: Network.LocalNet });
+
+    expect(() => provider.watchTransactionSSE("", 100)).toThrow(/txId must be a non-empty string/);
+    expect(() => provider.watchTransactionSSE("tx_1", 0)).toThrow(/timeoutMs must be a positive finite number/);
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });

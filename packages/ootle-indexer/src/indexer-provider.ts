@@ -53,7 +53,8 @@ export class IndexerProvider implements Provider {
    * Creates an IndexerProvider and verifies connectivity by fetching the indexer identity.
    */
   public static async connect(options: IndexerProviderOptions): Promise<IndexerProvider> {
-    if (options.url.trim() === "") {
+    const url = options.url.trim();
+    if (url === "") {
       throw new InvalidArgumentError("IndexerProvider.connect: url must be a non-empty string");
     }
     const timeoutMs = options.defaultTransactionTimeoutMs ?? 60_000;
@@ -62,9 +63,9 @@ export class IndexerProvider implements Provider {
         `IndexerProvider.connect: defaultTransactionTimeoutMs must be a positive finite number, got ${timeoutMs}`,
       );
     }
-    const client = IndexerClient.usingFetchTransport(options.url);
+    const client = IndexerClient.usingFetchTransport(url);
     await client.identityGet();
-    return new IndexerProvider(client, options.network, options.url, timeoutMs);
+    return new IndexerProvider(client, options.network, url, timeoutMs);
   }
 
   /** Exposes the underlying IndexerClient for advanced use (e.g. resolveWantInputs). */
@@ -80,11 +81,10 @@ export class IndexerProvider implements Provider {
    * and reused for all subsequent calls on this provider instance.
    */
   public watchTransactionSSE(txId: string, timeoutMs?: number): PendingTransaction {
-    if (!this._watcher) {
-      this._watcher = new TransactionWatcher(this._url);
-      this._watcher.start();
-    }
-    return this._watcher.watch(txId, this.client, timeoutMs ?? this.defaultTransactionTimeoutMs);
+    const watcher = this._watcher ?? new TransactionWatcher(this._url);
+    const pending = watcher.watch(txId, this.client, timeoutMs ?? this.defaultTransactionTimeoutMs);
+    this._watcher = watcher;
+    return pending;
   }
 
   /**
@@ -145,12 +145,13 @@ export class IndexerProvider implements Provider {
       return { substates: {}, proofs: {}, commit_proofs: {} };
     }
 
+    const uniqueRequests = [...new Set(requests)];
     const substates: GetSubstatesResponse["substates"] = {};
     const proofs: GetSubstatesResponse["proofs"] = {};
     const commitProofs: GetSubstatesResponse["commit_proofs"] = {};
 
-    for (let i = 0; i < requests.length; i += MAX_SUBSTATES_PER_FETCH) {
-      const batch = requests.slice(i, i + MAX_SUBSTATES_PER_FETCH);
+    for (let i = 0; i < uniqueRequests.length; i += MAX_SUBSTATES_PER_FETCH) {
+      const batch = uniqueRequests.slice(i, i + MAX_SUBSTATES_PER_FETCH);
       const res = await this.client.fetchSubstates({ requests: batch, cached_only: false, include_proofs: false });
       Object.assign(substates, res.substates);
       Object.assign(proofs, res.proofs);

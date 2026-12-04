@@ -198,4 +198,24 @@ describe("IndexerProvider.fetchSubstates", () => {
       block_5: "proof_5",
     });
   });
+
+  it("deduplicates repeated substate IDs before chunking fetchSubstates batches", async () => {
+    const uniqueIds = Array.from({ length: 15 }, (_, i) => `component_${String(i).padStart(64, "0")}` as SubstateId);
+    const repeated = [...uniqueIds, ...uniqueIds]; // 30 entries, but only 15 distinct IDs
+    const fetchSubstates = vi.fn().mockResolvedValue({ substates: {}, proofs: {}, commit_proofs: {} });
+    const client = {
+      identityGet: vi.fn().mockResolvedValue({}),
+      fetchSubstates,
+    };
+    vi.spyOn(IndexerClient, "usingFetchTransport").mockReturnValue(client as unknown as IndexerClient);
+    const provider = await IndexerProvider.connect({ url: "http://localhost:18300", network: Network.LocalNet });
+
+    await provider.fetchSubstates(repeated);
+    expect(fetchSubstates).toHaveBeenCalledTimes(1);
+    expect(fetchSubstates).toHaveBeenCalledWith({
+      requests: uniqueIds,
+      cached_only: false,
+      include_proofs: false,
+    });
+  });
 });

@@ -30,10 +30,11 @@ export class ProviderBuilder {
   }
 
   public withUrl(url: string): this {
-    if (url.trim() === "") {
+    const trimmed = url.trim();
+    if (trimmed === "") {
       throw new InvalidArgumentError("ProviderBuilder.withUrl: url must be a non-empty string");
     }
-    this._url = url;
+    this._url = trimmed;
     return this;
   }
 

@@ -194,6 +194,24 @@ class SseParser {
  * @throws {IndexerClientError} (caught + logged by the retry loop) if the SSE
  *   endpoint returns a non-success status.
  */
+function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    const onSleepAbort = () => {
+      clearTimeout(t);
+      resolve();
+    };
+    const t = setTimeout(() => {
+      signal.removeEventListener("abort", onSleepAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onSleepAbort, { once: true });
+  });
+}
+
 export async function* openEventStream(url: string, signal: AbortSignal): AsyncGenerator<IndexerSseEvent> {
   const RETRY_DELAY_MS = 5_000;
 
@@ -218,13 +236,21 @@ export async function* openEventStream(url: string, signal: AbortSignal): AsyncG
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       const parser = new SseParser(url);
+      let yieldedEvent = false;
 
       try {
         while (!signal.aborted) {
           const { done, value } = await reader.read();
-          if (done) break;
+          if (done) {
+            for (const event of parser.push(decoder.decode())) {
+              yieldedEvent = true;
+              yield event;
+            }
+            break;
+          }
 
           for (const event of parser.push(decoder.decode(value, { stream: true }))) {
+            yieldedEvent = true;
             yield event;
           }
         }
@@ -232,22 +258,18 @@ export async function* openEventStream(url: string, signal: AbortSignal): AsyncG
         // Closes the connection, including after a parse error
         reader.cancel().catch(() => {});
       }
+
+      if (!signal.aborted && !yieldedEvent) {
+        console.warn("[ootle-indexer] SSE stream closed without events, retrying in 5 s");
+        await sleepWithAbort(RETRY_DELAY_MS, signal);
+      }
     } catch (err) {
       if (signal.aborted) return;
-      if ((err as { name?: string }).name === "AbortError") return;
+      if (typeof err === "object" && err !== null && "name" in err && err.name === "AbortError") return;
       // Log and retry after back-off.
-      console.warn("[ootle-indexer] SSE stream error, retrying in 5 s:", (err as Error).message);
-      await new Promise<void>((resolve) => {
-        const onSleepAbort = () => {
-          clearTimeout(t);
-          resolve();
-        };
-        const t = setTimeout(() => {
-          signal.removeEventListener("abort", onSleepAbort);
-          resolve();
-        }, RETRY_DELAY_MS);
-        signal.addEventListener("abort", onSleepAbort, { once: true });
-      });
+      const message = err instanceof Error ? err.message : String(err);
+      console.warn("[ootle-indexer] SSE stream error, retrying in 5 s:", message);
+      await sleepWithAbort(RETRY_DELAY_MS, signal);
     } finally {
       signal.removeEventListener("abort", onAbort);
     }

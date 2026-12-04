@@ -16,6 +16,7 @@ import type {
 import type { CommitOutcome } from "@tari-project/ootle";
 import {
   IndexerClientError,
+  InvalidArgumentError,
   OperationCancelledError,
   TransactionRejectedError,
   TransactionTimeoutError,
@@ -32,6 +33,7 @@ interface EventQueue {
 }
 
 let activeQueue: EventQueue | null = null;
+let lastOpenedUrl: string | null = null;
 
 /** The mocked event stream installs `activeQueue` on its first await; this asserts it is present. */
 function requireQueue(): EventQueue {
@@ -42,7 +44,8 @@ function requireQueue(): EventQueue {
 }
 
 vi.mock("./event-stream", () => ({
-  openEventStream: async function* (_url: string, signal: AbortSignal) {
+  openEventStream: async function* (url: string, signal: AbortSignal) {
+    lastOpenedUrl = url;
     // Per-test event queue: tests grab `activeQueue` to push events.
     const pending: { type: string; data: unknown }[] = [];
     let resolveNext: (() => void) | null = null;
@@ -209,6 +212,71 @@ describe("TransactionWatcher SSE routing", () => {
     requireQueue().push(abortEvent("tx_fee", "user-side revert"));
 
     await expect(pending.watch()).rejects.toThrow(/only committed fees \(execution aborted\): user-side revert/);
+  });
+
+  it("polls past Pending receipt on SSE Abort until finalized FeeIntentCommit arrives", async () => {
+    const getTransactionResult = vi
+      .fn()
+      .mockResolvedValueOnce({ result: "Pending" })
+      .mockResolvedValueOnce(
+        finalizedResult(
+          { Abort: "ExecutionFailure" },
+          {
+            abort_details: "user-side revert",
+            executionResult: SERVED_ACCEPT_FEE_REJECT_REST_RESULT,
+          },
+        ),
+      );
+    const client = makeClient(getTransactionResult);
+    const pending = watcher.watch("tx_abort_lag", client, 60_000);
+
+    await flushQueueInstall();
+    requireQueue().push(abortEvent("tx_abort_lag", "user-side revert"));
+
+    const err = await pending.watch().catch((e) => e);
+    expect(err).toBeInstanceOf(TransactionRejectedError);
+    expect((err as TransactionRejectedError).reason).toBe("FeeIntentCommit: user-side revert");
+    expect(getTransactionResult).toHaveBeenCalledTimes(2);
+  });
+
+  it("retries transient receipt-fetch errors on SSE Abort and classifies FeeIntentCommit", async () => {
+    const getTransactionResult = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("HTTP 503: temporary indexer outage"))
+      .mockResolvedValueOnce(
+        finalizedResult(
+          { Abort: "ExecutionFailure" },
+          {
+            abort_details: "user-side revert",
+            executionResult: SERVED_ACCEPT_FEE_REJECT_REST_RESULT,
+          },
+        ),
+      );
+    const client = makeClient(getTransactionResult);
+    const pending = watcher.watch("tx_abort_retry", client, 60_000);
+
+    await flushQueueInstall();
+    requireQueue().push(abortEvent("tx_abort_retry", "user-side revert"));
+
+    const err = await pending.watch().catch((e) => e);
+    expect(err).toBeInstanceOf(TransactionRejectedError);
+    expect((err as TransactionRejectedError).reason).toBe("FeeIntentCommit: user-side revert");
+    expect(getTransactionResult).toHaveBeenCalledTimes(2);
+  });
+
+  it("falls back to SSE abort reason with cause when REST receipt fetch fails past deadline on SSE Abort", async () => {
+    const outage = new Error("HTTP 502: bad gateway");
+    const getTransactionResult = vi.fn().mockRejectedValue(outage);
+    const client = makeClient(getTransactionResult);
+    const pending = watcher.watch("tx_abort_outage", client, 5);
+
+    await flushQueueInstall();
+    requireQueue().push(abortEvent("tx_abort_outage", "consensus abort"));
+
+    const err = await pending.watch().catch((e) => e);
+    expect(err).toBeInstanceOf(TransactionRejectedError);
+    expect((err as TransactionRejectedError).reason).toBe("consensus abort");
+    expect((err as Error).cause).toBe(outage);
   });
 
   it("throws FeeIntentCommit on SSE Commit when receipt shows AcceptFeeRejectRest", async () => {
@@ -607,6 +675,90 @@ describe("PendingTransaction.cancel()", () => {
     watcher.stop();
     // No assertions on errors here beyond the initial — the test passes by not
     // throwing an unhandled rejection while tests teardown.
+  });
+
+  it("rejects with OperationCancelledError when cancelled during SSE Abort receipt fetch", async () => {
+    const getTransactionResult = vi.fn().mockReturnValue(new Promise<never>(() => {}));
+    const client = makeClient(getTransactionResult);
+    const pending = new PendingTransaction("tx_cancel_abort_poll", watcher, client, 60_000);
+
+    const captured = pending.watch().catch((err) => err);
+    await flushQueueInstall();
+    requireQueue().push(abortEvent("tx_cancel_abort_poll", "aborted"));
+
+    for (let i = 0; i < 20 && getTransactionResult.mock.calls.length === 0; i++) {
+      await Promise.resolve();
+    }
+    expect(getTransactionResult).toHaveBeenCalledWith("tx_cancel_abort_poll");
+
+    pending.cancel();
+
+    const err = await captured;
+    expect(err).toBeInstanceOf(OperationCancelledError);
+  });
+
+  it("cancels all concurrent watch() calls on the same PendingTransaction handle", async () => {
+    const getTransactionResult = vi
+      .fn()
+      .mockResolvedValueOnce(finalizedResult("Commit"))
+      .mockReturnValueOnce(new Promise<never>(() => {}));
+    const client = makeClient(getTransactionResult);
+    const pending = new PendingTransaction("tx_same_handle", watcher, client, 60_000);
+
+    const w1 = pending.watch();
+    const w2 = pending.watch().catch((err) => err);
+    await flushQueueInstall();
+
+    // SSE event resolves both SSE waiters; w1 settles via REST while w2 stays parked in REST fetch.
+    requireQueue().push(commitEvent("tx_same_handle"));
+    expect(await w1).toEqual({ outcome: "Commit" });
+
+    // w1's finally block must not wipe w2's cancellation handle.
+    pending.cancel();
+    expect(await w2).toBeInstanceOf(OperationCancelledError);
+
+    // Concurrent watches parked in the SSE phase are all cancelled together too.
+    const w3 = pending.watch().catch((err) => err);
+    const w4 = pending.watch().catch((err) => err);
+    await flushQueueInstall();
+    pending.cancel();
+    expect(await w3).toBeInstanceOf(OperationCancelledError);
+    expect(await w4).toBeInstanceOf(OperationCancelledError);
+    watcher.stop();
+  });
+
+  it("validates baseUrl, txId, and timeoutMs and handles > 32-bit timeoutMs without 1ms overflow", async () => {
+    const client = makeClient(vi.fn().mockResolvedValue(finalizedResult("Commit")));
+
+    expect(() => new TransactionWatcher("   ")).toThrow(InvalidArgumentError);
+    expect(() => watcher.watch("   ", client, 1_000)).toThrow(InvalidArgumentError);
+    expect(() => watcher.watch("tx_bad_timeout", client, 0)).toThrow(InvalidArgumentError);
+    expect(() => watcher.watch("tx_bad_timeout", client, -10)).toThrow(InvalidArgumentError);
+    expect(() => watcher.watch("tx_bad_timeout", client, Number.NaN)).toThrow(InvalidArgumentError);
+    expect(() => watcher.watch("tx_bad_timeout", client, Number.POSITIVE_INFINITY)).toThrow(InvalidArgumentError);
+
+    const slashWatcher = new TransactionWatcher("  http://localhost:18300///  ");
+    slashWatcher.start();
+    await flushQueueInstall();
+    expect(lastOpenedUrl).toBe("http://localhost:18300/events");
+    slashWatcher.stop();
+
+    // A finite timeout exceeding 2^31 - 1 ms must not overflow setTimeout into firing in 1ms.
+    vi.useFakeTimers();
+    try {
+      const getTransactionResult = vi.fn().mockResolvedValue({ result: "Pending" });
+      const longPending = watcher.watch("tx_32bit_overflow", makeClient(getTransactionResult), 3_000_000_000);
+      const promise = longPending.watch().catch((err) => err);
+      await flushQueueInstall();
+
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(getTransactionResult).not.toHaveBeenCalled();
+
+      longPending.cancel();
+      expect(await promise).toBeInstanceOf(OperationCancelledError);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
