@@ -59,6 +59,8 @@ export interface WatchOptions {
   pollIntervalMs?: number;
   /** Maximum time to wait before throwing a timeout error, in milliseconds. Defaults to 60000ms. */
   timeoutMs?: number;
+  /** Optional signal to cancel an in-flight watch with `OperationCancelledError`. */
+  signal?: AbortSignal;
 }
 
 /**

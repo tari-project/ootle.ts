@@ -124,6 +124,15 @@ export async function decryptOwnedUtxo(
  * @throws {InvalidArgumentError} if `specs` is empty or any spec fails {@link assertValidOutput}.
  * @throws if `crypto.validateTransfer` rejects the built statement (the error is propagated as-is).
  */
+function sameOptionalBytes(a: Uint8Array | undefined, b: Uint8Array | undefined): boolean {
+  if (a === undefined && b === undefined) return true;
+  if (a === undefined || b === undefined || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 export async function generateOutputsStatement(
   crypto: StealthCryptoProvider,
   specs: Output[],
@@ -133,8 +142,39 @@ export async function generateOutputsStatement(
     throw new InvalidArgumentError("generateOutputsStatement: at least one stealth output is required");
   }
   specs.forEach((spec, i) => assertValidOutput(spec, `generateOutputsStatement: specs[${i}]`));
-  const { statement: outputsStatement, outputMask } = await crypto.generateOutputsStatement(specs, revealed);
+  const resourceAddress = specs[0].resourceAddress;
+  const expectedViewKey = specs[0].resourceViewKey;
+  for (let i = 1; i < specs.length; i++) {
+    if (specs[i].resourceAddress !== resourceAddress) {
+      throw new InvalidArgumentError(
+        `generateOutputsStatement: all outputs must target the same resourceAddress ` +
+          `(specs[0] has ${resourceAddress}, specs[${i}] has ${specs[i].resourceAddress})`,
+      );
+    }
+    if (!sameOptionalBytes(expectedViewKey, specs[i].resourceViewKey)) {
+      throw new InvalidArgumentError(
+        "generateOutputsStatement: all outputs in a statement must share the same resourceViewKey",
+      );
+    }
+  }
+  if (revealed !== null) {
+    if (revealed.amount <= 0n) {
+      throw new InvalidArgumentError(
+        `generateOutputsStatement: revealed.amount must be > 0, got ${revealed.amount}; pass null for no revealed output`,
+      );
+    }
+    if (revealed.amount >> 128n !== 0n) {
+      throw new InvalidArgumentError(`generateOutputsStatement: revealed.amount overflows u128: ${revealed.amount}`);
+    }
+    assertByteLength(revealed.receiver, SCALAR_LENGTH, "generateOutputsStatement: revealed.receiver");
+  }
   const revealedInputAmount = specs.reduce((sum, s) => sum + s.amount, 0n) + (revealed?.amount ?? 0n);
+  if (revealedInputAmount >> 128n !== 0n) {
+    throw new InvalidArgumentError(
+      `generateOutputsStatement: total revealed input amount overflows u128: ${revealedInputAmount}`,
+    );
+  }
+  const { statement: outputsStatement, outputMask } = await crypto.generateOutputsStatement(specs, revealed);
   const inputsStatement = await crypto.buildInputsStatement([], revealedInputAmount);
   const balanceProof = await signBalanceProof(crypto, Mask.zero(), outputMask, inputsStatement, outputsStatement);
   const statement = new StealthTransferStatement(inputsStatement, outputsStatement, balanceProof);

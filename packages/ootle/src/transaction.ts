@@ -18,8 +18,14 @@ import {
   generateKeypair,
   sealTransaction as wasmSealTransaction,
 } from "@tari-project/ootle-wasm";
-import { assertByteLength, toHexStr } from "./helpers";
-import { InvalidArgumentError, SignerError, TransactionRejectedError, TransactionTimeoutError } from "./errors";
+import { assertByteLength, fromHexStr, toHexStr } from "./helpers";
+import {
+  InvalidArgumentError,
+  OperationCancelledError,
+  SignerError,
+  TransactionRejectedError,
+  TransactionTimeoutError,
+} from "./errors";
 import { RAW_JSON_FRAGMENT } from "./stealth/instruction";
 import type { RawJsonFragment } from "./stealth/instruction";
 import { decodeExecuteResult } from "./helpers/decode";
@@ -43,29 +49,58 @@ import { decodeExecuteResult } from "./helpers/decode";
  * client packages used to install was removed in 0.39.
  */
 export function serializeUnsignedTx(unsignedTx: UnsignedTransactionV1): string {
-  const fragments: string[] = [];
-  const placeholderFor = (i: number): string => `__ootleRawJson:${i}__`;
-  const serialized = JSON.stringify(unsignedTx, (_key, value: unknown) => {
-    if (typeof value === "bigint") {
-      return value.toString();
+  const stringifyWithPrefix = (prefix: string): { serialized: string; fragments: string[] } => {
+    const collected: string[] = [];
+    const out = JSON.stringify(unsignedTx, (_key, value: unknown) => {
+      if (typeof value === "bigint") {
+        return value.toString();
+      }
+      if (typeof value === "object" && value !== null && RAW_JSON_FRAGMENT in value) {
+        const raw = (value as RawJsonFragment)[RAW_JSON_FRAGMENT];
+        if (typeof raw !== "string" || raw.trim().length === 0) {
+          throw new InvalidArgumentError("serializeUnsignedTx: raw-JSON fragment must be a non-empty string");
+        }
+        const placeholder = `${prefix}:${collected.length}__`;
+        collected.push(raw);
+        return placeholder;
+      }
+      return value;
+    });
+    return { serialized: out, fragments: collected };
+  };
+
+  let prefix = "__ootleRawJson";
+  let { serialized, fragments } = stringifyWithPrefix(prefix);
+  if (fragments.length === 0) {
+    return serialized;
+  }
+
+  // If user transaction strings or fragments happen to mention the chosen placeholder prefix,
+  // extend the prefix until it is guaranteed absent from every non-placeholder site.
+  const hasPrefixCollision = (json: string, frags: string[], pfx: string): boolean => {
+    if (frags.some((f) => f.includes(pfx))) {
+      return true;
     }
-    if (typeof value === "object" && value !== null && RAW_JSON_FRAGMENT in value) {
-      const placeholder = placeholderFor(fragments.length);
-      fragments.push((value as RawJsonFragment)[RAW_JSON_FRAGMENT]);
-      return placeholder;
+    let count = 0;
+    let idx = json.indexOf(pfx);
+    while (idx >= 0) {
+      count += 1;
+      idx = json.indexOf(pfx, idx + pfx.length);
     }
-    return value;
-  });
+    return count !== frags.length;
+  };
+  while (hasPrefixCollision(serialized, fragments, prefix)) {
+    prefix += "_";
+    ({ serialized, fragments } = stringifyWithPrefix(prefix));
+  }
+
   let spliced = serialized;
   for (let i = 0; i < fragments.length; i++) {
-    const quoted = JSON.stringify(placeholderFor(i));
+    const quoted = JSON.stringify(`${prefix}:${i}__`);
     const at = spliced.indexOf(quoted);
     if (at < 0) {
       throw new InvalidArgumentError(`serializeUnsignedTx: raw-JSON placeholder ${i} was not emitted`);
     }
-    // The placeholder must occur exactly once — a second occurrence means user data collided
-    // with the placeholder string, and splicing the wrong site would silently corrupt the
-    // signed bytes. Fail loud instead.
     if (spliced.indexOf(quoted, at + quoted.length) >= 0) {
       throw new InvalidArgumentError(`serializeUnsignedTx: raw-JSON placeholder ${i} collided with transaction data`);
     }
@@ -285,14 +320,20 @@ export async function signResolvedTransaction(
  */
 function canonicalSignatures(signatures: TransactionSignature[], authorizers: Uint8Array[]): TransactionSignature[] {
   const expected = authorizers.map(toHexStr);
-  const sorted = [...signatures].sort((a, b) =>
-    a.public_key.toLowerCase() < b.public_key.toLowerCase()
-      ? -1
-      : a.public_key.toLowerCase() > b.public_key.toLowerCase()
-        ? 1
-        : 0,
-  );
-  const actual = sorted.map((s) => s.public_key.toLowerCase());
+  const normalized = signatures.map((s, i): TransactionSignature => {
+    try {
+      const pubBytes = assertByteLength(fromHexStr(s.public_key), 32, `signatures[${i}].public_key`);
+      const sigBytes = assertByteLength(fromHexStr(s.signature), 64, `signatures[${i}].signature`);
+      return { public_key: toHexStr(pubBytes), signature: toHexStr(sigBytes) };
+    } catch (cause) {
+      throw new SignerError(
+        `signTransaction: malformed signature at index ${i}: ${cause instanceof Error ? cause.message : String(cause)}`,
+        { cause },
+      );
+    }
+  });
+  const sorted = normalized.sort((a, b) => (a.public_key < b.public_key ? -1 : a.public_key > b.public_key ? 1 : 0));
+  const actual = sorted.map((s) => s.public_key);
   if (actual.length !== expected.length || actual.some((key, i) => key !== expected[i])) {
     throw new SignerError(
       `signTransaction: the signatures (${actual.join(", ") || "none"}) do not match the authorizer set ` +
@@ -327,7 +368,10 @@ function decodeFeeOnlyRejectReason(executionResult: string | null): { reason: st
   if (execResult !== null && typeof execResult === "object" && "AcceptFeeRejectRest" in execResult) {
     const payload = (execResult as { AcceptFeeRejectRest: unknown }).AcceptFeeRejectRest;
     const rejectReason = Array.isArray(payload) && payload.length > 1 ? payload[1] : undefined;
-    const reason = rejectReason === undefined ? undefined : JSON.stringify(rejectReason);
+    const reason =
+      rejectReason === undefined
+        ? undefined
+        : JSON.stringify(rejectReason, (_k, v: unknown) => (typeof v === "bigint" ? v.toString() : v));
     return { reason };
   }
   return null;
@@ -394,6 +438,34 @@ export function classifyOutcome(
  * @throws {TransactionTimeoutError} when the transaction did not finalize within
  *   `timeoutMs`. The error's `.txId` identifies the polled transaction.
  */
+const MAX_TIMER_DELAY_MS = 0x7fffffff;
+
+function throwIfAborted(signal: AbortSignal | undefined, txId: string): void {
+  if (signal?.aborted) {
+    throw new OperationCancelledError(`Watch for transaction ${txId} was cancelled`, {
+      cause: signal.reason,
+    });
+  }
+}
+
+function sleepAbortable(delayMs: number, signal: AbortSignal | undefined, txId: string): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new OperationCancelledError(`Watch for transaction ${txId} was cancelled`, { cause: signal.reason }));
+      return;
+    }
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(new OperationCancelledError(`Watch for transaction ${txId} was cancelled`, { cause: signal?.reason }));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, delayMs);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 export async function watchTransaction(
   provider: Provider,
   txId: string,
@@ -401,9 +473,21 @@ export async function watchTransaction(
 ): Promise<IndexerGetTransactionResultResponse> {
   const pollIntervalMs = opts?.pollIntervalMs ?? 500;
   const timeoutMs = opts?.timeoutMs ?? 60_000;
+  if (!Number.isFinite(pollIntervalMs) || pollIntervalMs <= 0) {
+    throw new InvalidArgumentError(
+      `watchTransaction: pollIntervalMs must be a finite positive number, got ${pollIntervalMs}`,
+    );
+  }
+  if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
+    throw new InvalidArgumentError(
+      `watchTransaction: timeoutMs must be a finite non-negative number, got ${timeoutMs}`,
+    );
+  }
+  const signal = opts?.signal;
   const deadline = Date.now() + timeoutMs;
 
   while (true) {
+    throwIfAborted(signal, txId);
     const response = await provider.getTransactionResult(txId);
     const result: IndexerTransactionFinalizedResult = response.result;
 
@@ -425,11 +509,12 @@ export async function watchTransaction(
       return response;
     }
 
-    if (Date.now() >= deadline) {
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
       throw new TransactionTimeoutError(`Transaction ${txId} did not finalize within ${timeoutMs}ms`, { txId });
     }
 
-    await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+    await sleepAbortable(Math.min(pollIntervalMs, remainingMs, MAX_TIMER_DELAY_MS), signal, txId);
   }
 }
 

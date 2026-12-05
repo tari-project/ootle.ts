@@ -23,6 +23,97 @@ import {
 } from "@tari-project/ootle-wasm-bor";
 import { CryptoBridgeError } from "../errors";
 
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
+
+function isAsciiDigit(code: number): boolean {
+  return code >= 0x30 && code <= 0x39;
+}
+
+/**
+ * Parses engine JSON while preserving bare integers outside IEEE-754 safe-integer bounds
+ * (`|n| > 2^53 - 1`, such as large `u64` fee breakdown or `minimum_value_promise` values)
+ * as exact `bigint`s rather than rounding them to `number`. Safe integers stay `number`.
+ */
+function parseLosslessJson<T>(json: string): T {
+  if (!/\d{16}/.test(json)) {
+    return JSON.parse(json) as T;
+  }
+
+  let sentinelPrefix = "__ootleBigInt:";
+  while (json.includes(sentinelPrefix)) {
+    sentinelPrefix = `_${sentinelPrefix}`;
+  }
+
+  let out = "";
+  let cursor = 0;
+  let i = 0;
+  let replacedAny = false;
+
+  while (i < json.length) {
+    const ch = json.charCodeAt(i);
+    if (ch === 0x22 /* " */) {
+      i += 1;
+      while (i < json.length) {
+        const strCh = json.charCodeAt(i);
+        if (strCh === 0x5c /* \ */) {
+          i += 2;
+        } else if (strCh === 0x22 /* " */) {
+          i += 1;
+          break;
+        } else {
+          i += 1;
+        }
+      }
+      continue;
+    }
+
+    if (ch === 0x2d /* - */ || isAsciiDigit(ch)) {
+      const start = i;
+      if (ch === 0x2d) i += 1;
+      const digitsStart = i;
+      while (i < json.length && isAsciiDigit(json.charCodeAt(i))) {
+        i += 1;
+      }
+      const digitsLen = i - digitsStart;
+      const next = i < json.length ? json.charCodeAt(i) : 0;
+      const isFloat = next === 0x2e /* . */ || next === 0x65 /* e */ || next === 0x45; /* E */
+      if (isFloat) {
+        i += 1;
+        while (i < json.length) {
+          const fc = json.charCodeAt(i);
+          if (isAsciiDigit(fc) || fc === 0x2b || fc === 0x2d || fc === 0x65 || fc === 0x45 || fc === 0x2e) {
+            i += 1;
+          } else {
+            break;
+          }
+        }
+        continue;
+      }
+      if (digitsLen >= 16) {
+        const token = json.slice(start, i);
+        const value = BigInt(token);
+        if (value > MAX_SAFE_BIGINT || value < MIN_SAFE_BIGINT) {
+          out += `${json.slice(cursor, start)}"${sentinelPrefix}${token}"`;
+          cursor = i;
+          replacedAny = true;
+        }
+      }
+      continue;
+    }
+
+    i += 1;
+  }
+
+  if (!replacedAny) {
+    return JSON.parse(json) as T;
+  }
+  out += json.slice(cursor);
+  return JSON.parse(out, (_key, value: unknown) =>
+    typeof value === "string" && value.startsWith(sentinelPrefix) ? BigInt(value.slice(sentinelPrefix.length)) : value,
+  ) as T;
+}
+
 function decodeWith<T>(name: string, decode: (encoded: string) => string, encoded: string): T {
   let json: string;
   try {
@@ -33,7 +124,7 @@ function decodeWith<T>(name: string, decode: (encoded: string) => string, encode
       context: name,
     });
   }
-  return JSON.parse(json) as T;
+  return parseLosslessJson<T>(json);
 }
 
 /** Decodes a base64 CBOR `SubstateValue`, as in `SubstateState.up.substate` and `EncodedSubstate.value`. */
