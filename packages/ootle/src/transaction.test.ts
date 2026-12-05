@@ -17,10 +17,17 @@ import {
   classifyOutcome,
   resolveTransaction,
   serializeUnsignedTx,
+  signResolvedTransaction,
   watchTransaction,
 } from "./transaction";
 import { fromHexStr } from "./helpers";
-import { InvalidArgumentError, TransactionRejectedError, TransactionTimeoutError } from "./errors";
+import {
+  InvalidArgumentError,
+  OperationCancelledError,
+  SignerError,
+  TransactionRejectedError,
+  TransactionTimeoutError,
+} from "./errors";
 import { RAW_JSON_FRAGMENT } from "./stealth/instruction";
 import { fakeProvider } from "./test/fake-provider";
 import { finalized, trivialUnsignedTx } from "./test/tx-builders";
@@ -383,5 +390,85 @@ describe("watchTransaction", () => {
     await expect(watchTransaction(provider, "tx_slow", { pollIntervalMs: 1, timeoutMs: 20 })).rejects.toThrow(
       /Transaction tx_slow did not finalize within 20ms/,
     );
+  });
+
+  it("clamps sleep to remaining deadline instead of oversleeping pollIntervalMs", async () => {
+    const getTransactionResult = vi.fn(async () => ({ result: "Pending" as const }));
+    const provider = fakeProvider({ getTransactionResult });
+
+    const start = Date.now();
+    await expect(watchTransaction(provider, "tx_clamp", { pollIntervalMs: 5_000, timeoutMs: 25 })).rejects.toThrow(
+      TransactionTimeoutError,
+    );
+    expect(Date.now() - start).toBeLessThan(500);
+  });
+
+  it("validates pollIntervalMs and timeoutMs instead of hanging on NaN or negative values", async () => {
+    const provider = fakeProvider({ getTransactionResult: vi.fn(async () => ({ result: "Pending" as const })) });
+
+    await expect(watchTransaction(provider, "tx_nan", { timeoutMs: Number.NaN })).rejects.toThrow(InvalidArgumentError);
+    await expect(watchTransaction(provider, "tx_neg_timeout", { timeoutMs: -1 })).rejects.toThrow(InvalidArgumentError);
+    await expect(watchTransaction(provider, "tx_zero_poll", { pollIntervalMs: 0 })).rejects.toThrow(
+      InvalidArgumentError,
+    );
+    await expect(watchTransaction(provider, "tx_nan_poll", { pollIntervalMs: Number.NaN })).rejects.toThrow(
+      InvalidArgumentError,
+    );
+  });
+
+  it("cancels immediately with OperationCancelledError when AbortSignal fires", async () => {
+    const getTransactionResult = vi.fn(async () => ({ result: "Pending" as const }));
+    const provider = fakeProvider({ getTransactionResult });
+
+    const preAborted = new AbortController();
+    preAborted.abort("stop");
+    await expect(
+      watchTransaction(provider, "tx_pre_abort", { pollIntervalMs: 50, timeoutMs: 5_000, signal: preAborted.signal }),
+    ).rejects.toThrow(OperationCancelledError);
+    expect(getTransactionResult).not.toHaveBeenCalled();
+
+    const inFlight = new AbortController();
+    setTimeout(() => inFlight.abort("user cancelled"), 15);
+    const start = Date.now();
+    await expect(
+      watchTransaction(provider, "tx_mid_abort", { pollIntervalMs: 5_000, timeoutMs: 5_000, signal: inFlight.signal }),
+    ).rejects.toThrow(OperationCancelledError);
+    expect(Date.now() - start).toBeLessThan(500);
+  });
+
+  it("splices raw-JSON fragments without colliding when user instruction text mentions the placeholder prefix", () => {
+    const frag = '{"ok":1}';
+    const tx = trivialUnsignedTx();
+    tx.instructions = [
+      {
+        CallFunction: {
+          address: "ab".repeat(32),
+          function: "__ootleRawJson:0__",
+          args: [],
+        },
+      },
+      {
+        StealthTransfer: {
+          resource_address_ref: { Address: "resource_" + "a".repeat(64) },
+          statement: { [RAW_JSON_FRAGMENT]: frag } as never,
+          revealed_input_bucket: null,
+        },
+      },
+    ];
+
+    const serialized = serializeUnsignedTx(tx);
+    expect(serialized).toContain('"function":"__ootleRawJson:0__"');
+    expect(serialized).toContain(`"statement":${frag}`);
+  });
+
+  it("wraps malformed signature hex/lengths from custom Signers in SignerError before WASM sealing", async () => {
+    const pubKey = new Uint8Array(32).fill(0x22);
+    const badSigner = {
+      getAddress: async () => "component_" + "22".repeat(32),
+      getPublicKey: async () => pubKey,
+      signTransaction: async () => [{ public_key: "22".repeat(32), signature: "aa".repeat(32) }],
+    };
+    const sealKp = { secret_key: new Uint8Array(32).fill(1), public_key: new Uint8Array(32).fill(2) };
+    await expect(signResolvedTransaction([badSigner], trivialUnsignedTx(), sealKp)).rejects.toThrow(SignerError);
   });
 });

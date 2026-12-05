@@ -12,7 +12,14 @@ import { TransactionBuilder } from "./builder";
 import type { UnsignedTransactionV1 } from "@tari-project/ootle-ts-bindings";
 import { microTariLiteral } from "./helpers/amount";
 import { resourceAddressLiteral } from "./helpers/cbor-literal";
+import { InvalidArgumentError } from "./errors";
 import type { Network } from "./network";
+
+function assertPositiveAmount(amount: bigint, context: string): void {
+  if (amount <= 0n) {
+    throw new InvalidArgumentError(`${context} must be positive, got ${amount}`);
+  }
+}
 
 /**
  * Fluent builder for common account component invocations.
@@ -28,9 +35,16 @@ import type { Network } from "./network";
  */
 export class AccountInvokeBuilder {
   private builder: TransactionBuilder;
+  private nextBucketIndex = 0;
 
   constructor(network: Network | number, maxEpoch: number) {
     this.builder = TransactionBuilder.new(network, maxEpoch);
+  }
+
+  private nextBucketName(): string {
+    const name = `__account_transfer_${this.nextBucketIndex}`;
+    this.nextBucketIndex += 1;
+    return name;
   }
 
   /**
@@ -46,6 +60,7 @@ export class AccountInvokeBuilder {
    * Adds a fee instruction paying from the account's default vault.
    */
   public feeTransactionPayFromComponent(componentAddress: ComponentAddress, maxFee: bigint): this {
+    assertPositiveAmount(maxFee, "AccountInvokeBuilder.feeTransactionPayFromComponent: maxFee");
     this.builder.feeTransactionPayFromComponent(componentAddress, maxFee);
     return this;
   }
@@ -60,13 +75,15 @@ export class AccountInvokeBuilder {
     amount: bigint,
     destinationAddress: string,
   ): this {
+    assertPositiveAmount(amount, "AccountInvokeBuilder.publicTransfer: amount");
+    const bucket = this.nextBucketName();
     this.builder
       .callMethod({ componentAddress: sourceAccount, methodName: "withdraw" }, [
         resourceAddressLiteral(resourceAddress),
         microTariLiteral(amount),
       ])
-      .saveVar("bucket")
-      .callMethod({ componentAddress: destinationAddress, methodName: "deposit" }, [{ Workspace: "bucket" }]);
+      .saveVar(bucket)
+      .callMethod({ componentAddress: destinationAddress, methodName: "deposit" }, [{ Workspace: bucket }]);
     return this;
   }
 
@@ -110,13 +127,30 @@ export class AccountInvokeBuilder {
 export class FaucetInvokeBuilder {
   private builder: TransactionBuilder;
   private readonly faucetAddress: ComponentAddress;
+  private nextBucketIndex = 0;
 
   constructor(network: Network | number, maxEpoch: number, faucetAddress: ComponentAddress) {
     this.builder = TransactionBuilder.new(network, maxEpoch);
     this.faucetAddress = faucetAddress;
   }
 
+  private nextBucketName(): string {
+    const name = `__faucet_bucket_${this.nextBucketIndex}`;
+    this.nextBucketIndex += 1;
+    return name;
+  }
+
+  /**
+   * Declares the transaction's substate inputs (e.g. the faucet component, faucet vault,
+   * and destination account) so the indexer resolves their versions before submission.
+   */
+  public withInputs(inputs: Array<SubstateRequirement | InputDeclaration>): this {
+    this.builder.withInputs(inputs);
+    return this;
+  }
+
   public feeTransactionPayFromComponent(componentAddress: ComponentAddress, maxFee: bigint): this {
+    assertPositiveAmount(maxFee, "FaucetInvokeBuilder.feeTransactionPayFromComponent: maxFee");
     this.builder.feeTransactionPayFromComponent(componentAddress, maxFee);
     return this;
   }
@@ -126,10 +160,12 @@ export class FaucetInvokeBuilder {
    * Mirrors `FaucetInvokeBuilder::take_faucet_funds` from ootle-rs.
    */
   public takeFaucetFunds(destinationAccount: ComponentAddress, amount: bigint): this {
+    assertPositiveAmount(amount, "FaucetInvokeBuilder.takeFaucetFunds: amount");
+    const bucket = this.nextBucketName();
     this.builder
       .callMethod({ componentAddress: this.faucetAddress, methodName: "take_free_coins" }, [microTariLiteral(amount)])
-      .saveVar("faucet_bucket")
-      .callMethod({ componentAddress: destinationAccount, methodName: "deposit" }, [{ Workspace: "faucet_bucket" }]);
+      .saveVar(bucket)
+      .callMethod({ componentAddress: destinationAccount, methodName: "deposit" }, [{ Workspace: bucket }]);
     return this;
   }
 
@@ -138,10 +174,11 @@ export class FaucetInvokeBuilder {
    * Mirrors `FaucetInvokeBuilder::take_max_faucet_funds` from ootle-rs.
    */
   public takeMaxFaucetFunds(destinationAccount: ComponentAddress): this {
+    const bucket = this.nextBucketName();
     this.builder
       .callMethod({ componentAddress: this.faucetAddress, methodName: "take_max_free_coins" }, [])
-      .saveVar("faucet_bucket")
-      .callMethod({ componentAddress: destinationAccount, methodName: "deposit" }, [{ Workspace: "faucet_bucket" }]);
+      .saveVar(bucket)
+      .callMethod({ componentAddress: destinationAccount, methodName: "deposit" }, [{ Workspace: bucket }]);
     return this;
   }
 

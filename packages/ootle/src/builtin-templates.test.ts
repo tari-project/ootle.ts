@@ -52,6 +52,50 @@ describe("AccountInvokeBuilder", () => {
     expect(tx.blobs).toEqual(["QUJD"]);
     expect(tx.instructions).toEqual([{ PublishTemplate: { binary: 0, metadata_hash: null } }]);
   });
+
+  it("does not clobber a caller workspaceBucket named 'bucket' when chained with publicTransfer", () => {
+    const secondDest = "component_" + "dd".repeat(32);
+    const tx = new AccountInvokeBuilder(TEST_NETWORK, TEST_MAX_EPOCH)
+      .publishTemplate(TEST_ACCOUNT_ADDRESS, "QUJD", "bucket")
+      .publicTransfer(TEST_ACCOUNT_ADDRESS, XTR_RESOURCE, 100n, DESTINATION_ADDRESS)
+      .publicTransfer(TEST_ACCOUNT_ADDRESS, XTR_RESOURCE, 200n, secondDest)
+      .build();
+    // Slot 0 belongs to publishTemplate("bucket"); slots 1 and 2 belong to the two transfers.
+    expect(tx.instructions).toEqual([
+      { PublishTemplate: { binary: 0, metadata_hash: null } },
+      { PutLastInstructionOutputOnWorkspace: { key: 0 } },
+      {
+        CallMethod: {
+          call: { Address: TEST_ACCOUNT_ADDRESS },
+          method: "withdraw",
+          args: [resourceAddressLiteral(XTR_RESOURCE), { Literal: "1864" }],
+        },
+      },
+      { PutLastInstructionOutputOnWorkspace: { key: 1 } },
+      {
+        CallMethod: {
+          call: { Address: DESTINATION_ADDRESS },
+          method: "deposit",
+          args: [{ Workspace: { id: 1, offset: null } }],
+        },
+      },
+      {
+        CallMethod: {
+          call: { Address: TEST_ACCOUNT_ADDRESS },
+          method: "withdraw",
+          args: [resourceAddressLiteral(XTR_RESOURCE), { Literal: "18c8" }],
+        },
+      },
+      { PutLastInstructionOutputOnWorkspace: { key: 2 } },
+      {
+        CallMethod: {
+          call: { Address: secondDest },
+          method: "deposit",
+          args: [{ Workspace: { id: 2, offset: null } }],
+        },
+      },
+    ]);
+  });
 });
 
 describe("AccountInvokeBuilder fee instructions", () => {
@@ -153,5 +197,38 @@ describe("FaucetInvokeBuilder", () => {
     ]);
     // The fee instruction must NOT leak into the main instruction list.
     expect(tx.instructions).toHaveLength(3);
+  });
+
+  it("supports withInputs on FaucetInvokeBuilder and rejects non-positive transfer/faucet/fee amounts", () => {
+    const tx = new FaucetInvokeBuilder(TEST_NETWORK, TEST_MAX_EPOCH, XTR_FAUCET_COMPONENT_ADDRESS)
+      .withInputs([{ substate_id: XTR_FAUCET_COMPONENT_ADDRESS, version: null }])
+      .takeFaucetFunds(TEST_ACCOUNT_ADDRESS, 500n)
+      .build();
+    expect(tx.inputs).toEqual([{ substate_id: XTR_FAUCET_COMPONENT_ADDRESS, version: null, is_write: true }]);
+
+    expect(() =>
+      new AccountInvokeBuilder(TEST_NETWORK, TEST_MAX_EPOCH).publicTransfer(
+        TEST_ACCOUNT_ADDRESS,
+        XTR_RESOURCE,
+        0n,
+        DESTINATION_ADDRESS,
+      ),
+    ).toThrow(/positive/);
+    expect(() =>
+      new AccountInvokeBuilder(TEST_NETWORK, TEST_MAX_EPOCH).feeTransactionPayFromComponent(TEST_ACCOUNT_ADDRESS, 0n),
+    ).toThrow(/positive/);
+    expect(() =>
+      new FaucetInvokeBuilder(TEST_NETWORK, TEST_MAX_EPOCH, XTR_FAUCET_COMPONENT_ADDRESS).takeFaucetFunds(
+        TEST_ACCOUNT_ADDRESS,
+        0n,
+      ),
+    ).toThrow(/positive/);
+    expect(() =>
+      new FaucetInvokeBuilder(
+        TEST_NETWORK,
+        TEST_MAX_EPOCH,
+        XTR_FAUCET_COMPONENT_ADDRESS,
+      ).feeTransactionPayFromComponent(TEST_ACCOUNT_ADDRESS, 0n),
+    ).toThrow(/positive/);
   });
 });

@@ -4,21 +4,26 @@
 import { microTariString } from "../helpers/amount";
 import { assertByteLength } from "../helpers/bytes";
 import { fromHexStr, toHexStr } from "../helpers/hex";
-import { InvalidArgumentError } from "../errors";
+import { CryptoBridgeError, InvalidArgumentError } from "../errors";
 import { Bytes32, SCALAR_LENGTH } from "./primitives";
 
 /**
- * Parse a decimal µTari amount string to `bigint`, rejecting empty/whitespace input.
+ * Parse a decimal µTari amount string to `bigint`, rejecting empty, whitespace, signed,
+ * non-decimal, or `> u128::MAX` input.
  *
- * `BigInt("")` and `BigInt("   ")` both return `0n` silently — a footgun for amounts
- * decoded off the wire. Guard so a malformed amount throws instead of being read as
- * zero (which would corrupt balance checks on-chain).
+ * `BigInt("")` and `BigInt("   ")` both return `0n` silently, and `BigInt("0xff")` /
+ * `BigInt("-1")` accept non-decimal or negative amounts — footguns for amounts decoded
+ * off the wire. Guard so any malformed amount raises {@link InvalidArgumentError}.
  */
 function decodeAmount(value: string, field: string): bigint {
-  if (value.trim() === "") {
-    throw new InvalidArgumentError(`${field} must be a non-empty decimal string`);
+  if (typeof value !== "string" || !/^\d+$/.test(value)) {
+    throw new InvalidArgumentError(`${field} must be a non-empty decimal integer string, got ${JSON.stringify(value)}`);
   }
-  return BigInt(value);
+  const amount = BigInt(value);
+  if (amount >> 128n !== 0n) {
+    throw new InvalidArgumentError(`${field} overflows u128: ${value}`);
+  }
+  return amount;
 }
 
 /**
@@ -130,6 +135,14 @@ export class StealthInputsStatement {
   public statementJson?: string;
 
   public constructor(inputs: StealthInput[], revealedAmount: bigint, statementJson?: string) {
+    if (revealedAmount < 0n) {
+      throw new InvalidArgumentError(
+        `StealthInputsStatement: revealedAmount must be non-negative, got ${revealedAmount}`,
+      );
+    }
+    if (revealedAmount >> 128n !== 0n) {
+      throw new InvalidArgumentError(`StealthInputsStatement: revealedAmount overflows u128: ${revealedAmount}`);
+    }
     this.inputs = inputs;
     this.revealedAmount = revealedAmount;
     this.statementJson = statementJson;
@@ -142,19 +155,30 @@ export class StealthInputsStatement {
 
   /**
    * Structural view (NOT the signed wire payload — see class docs). Amounts are
-   * decimal strings to keep `bigint` out of JSON.
+   * decimal strings to keep `bigint` out of JSON; `statement_json` preserves the
+   * WASM-produced wire bytes when present so confidential-input statements round-trip
+   * losslessly through {@link fromJSON}.
    */
-  public toJSON(): { inputs: StealthInputJson[]; revealed_amount: string } {
-    return {
+  public toJSON(): { inputs: StealthInputJson[]; revealed_amount: string; statement_json?: string } {
+    const json: { inputs: StealthInputJson[]; revealed_amount: string; statement_json?: string } = {
       inputs: this.inputs.map((i) => i.toJSON()),
       revealed_amount: microTariString(this.revealedAmount),
     };
+    if (this.statementJson !== undefined) {
+      json.statement_json = this.statementJson;
+    }
+    return json;
   }
 
-  public static fromJSON(json: { inputs: StealthInputJson[]; revealed_amount: string }): StealthInputsStatement {
+  public static fromJSON(json: {
+    inputs: StealthInputJson[];
+    revealed_amount: string;
+    statement_json?: string;
+  }): StealthInputsStatement {
     return new StealthInputsStatement(
       json.inputs.map(StealthInput.fromJSON),
       decodeAmount(json.revealed_amount, "revealed_amount"),
+      json.statement_json,
     );
   }
 }
@@ -217,7 +241,7 @@ export class StealthOutputsStatement {
  *   outputs statement (viewable-balance resources only); omitted when absent.
  */
 export interface StealthTransferStatementJson {
-  inputs: { inputs: StealthInputJson[]; revealed_amount: string };
+  inputs: { inputs: StealthInputJson[]; revealed_amount: string; statement_json?: string };
   outputs: string;
   resource_view_key?: string;
   balance_proof?: BalanceProofSignatureJson;
@@ -299,6 +323,12 @@ export class StealthTransferStatement {
    * @throws {InvalidArgumentError} if either statement fragment is not a JSON object.
    */
   public toCompactJson(): string {
+    if (this.inputsStatement.statementJson === undefined && this.inputsStatement.inputs.length > 0) {
+      throw new CryptoBridgeError(
+        "inputs statement has confidential inputs but no WASM statementJson — call buildInputsStatement first",
+        { context: "StealthTransferStatement.toCompactJson" },
+      );
+    }
     const inputsFragment = this.inputsStatement.statementJson ?? JSON.stringify(this.inputsStatement.toJSON());
     const outputsFragment = this.outputsStatement.statementJson; // raw WASM canonical string, carried verbatim
     assertJsonObject(inputsFragment, "inputs_statement");

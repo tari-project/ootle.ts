@@ -80,9 +80,10 @@ describe("createOutput", () => {
     expect(o.minimumValuePromise).toBe(50n);
   });
 
-  it("rejects amount <= 0n", () => {
+  it("rejects amount <= 0n or overflowing u64", () => {
     expect(() => createOutput({ destination: "a", amount: 0n, resourceAddress: "r" })).toThrow();
     expect(() => createOutput({ destination: "a", amount: -1n, resourceAddress: "r" })).toThrow();
+    expect(() => createOutput({ destination: "a", amount: 1n << 64n, resourceAddress: "r" })).toThrow(/overflows u64/);
   });
 
   it("rejects minimumValuePromise < 0n or > amount", () => {
@@ -347,5 +348,32 @@ describe("StealthTransferStatement", () => {
     // Sanity: a naive JSON.parse round-trip WOULD have corrupted the u64 (proves the
     // byte-exact path is necessary, not theoretical).
     expect(String(JSON.parse(compact).outputs_statement.outputs[0].amount)).not.toBe(bigU64);
+  });
+
+  it("preserves WASM inputs statementJson across toJSON/fromJSON for confidential-input transfers", () => {
+    const commitment = bytes(SCALAR_LENGTH, 7);
+    const wasmInputsJson = `{"inputs":[{"commitment":"${toHexStr(commitment)}","witness":"KeyPath"}],"revealed_amount":"0"}`;
+    const inputs = new StealthInputsStatement([new StealthInput(commitment)], 0n, wasmInputsJson);
+    const env = new StealthTransferStatement(inputs, StealthOutputsStatement.fromJSON(outputsWire));
+
+    const roundTripped = StealthTransferStatement.fromJSON(env.toJSON());
+    expect(roundTripped.inputsStatement.statementJson).toBe(wasmInputsJson);
+    expect(roundTripped.toCompactJson()).toContain(`"inputs_statement":${wasmInputsJson}`);
+  });
+
+  it("refuses toCompactJson() when confidential inputs lack WASM statementJson", () => {
+    const inputs = new StealthInputsStatement([new StealthInput(bytes(SCALAR_LENGTH, 3))], 0n);
+    const env = new StealthTransferStatement(inputs, StealthOutputsStatement.fromJSON(outputsWire));
+    expect(() => env.toCompactJson()).toThrow(/buildInputsStatement/);
+  });
+
+  it("rejects negative, non-decimal, or >u128 revealed_amount in StealthInputsStatement", () => {
+    expect(() => StealthInputsStatement.fromJSON({ inputs: [], revealed_amount: "-1" })).toThrow(/revealed_amount/);
+    expect(() => StealthInputsStatement.fromJSON({ inputs: [], revealed_amount: "0xff" })).toThrow(/revealed_amount/);
+    expect(() => StealthInputsStatement.fromJSON({ inputs: [], revealed_amount: " 10 " })).toThrow(/revealed_amount/);
+    expect(() => StealthInputsStatement.fromJSON({ inputs: [], revealed_amount: (1n << 128n).toString() })).toThrow(
+      /overflows u128/,
+    );
+    expect(() => StealthInputsStatement.revealedOnly(-5n)).toThrow(/non-negative/);
   });
 });

@@ -16,12 +16,17 @@ import type {
   SubstateValue,
   Utxo,
 } from "@tari-project/ootle-ts-bindings";
+import { InvalidArgumentError } from "../errors";
+import { assertByteLength } from "../helpers/bytes";
 import { fromHexStr, toHexStr } from "../helpers/hex";
 import { upSubstateValue } from "../helpers/substate";
 import { SCALAR_LENGTH } from "./primitives";
 
 /** Substate-id prefix for a stealth/confidential UTXO (`utxo_{resourceHex}_{commitmentHex}`). */
 const UTXO_ID_PREFIX = "utxo";
+
+/** Number of hex characters in a 32-byte commitment or resource object key. */
+const COMMITMENT_HEX_LENGTH = SCALAR_LENGTH * 2;
 
 /**
  * Compose a stealth UTXO substate id from a resource address and a 32-byte commitment.
@@ -32,19 +37,28 @@ const UTXO_ID_PREFIX = "utxo";
  * `IndexerProvider.getStealthUtxo` fetch composes, so the spend builder can register a
  * stealth input as a tx input **without** reaching into the concrete indexer client.
  *
- * @param resourceAddress - The resource address (`resource_<hex>`) or a bare hex string.
+ * @param resourceAddress - The resource address (`resource_<hex>`) or a bare 64-char hex string.
  * @param commitment - The output's 32-byte Pedersen commitment.
- * @returns The `utxo_{resourceHex}_{commitmentHex}` substate id.
+ * @returns The canonical lowercase `utxo_{resourceHex}_{commitmentHex}` substate id.
+ * @throws {InvalidArgumentError} if `resourceAddress` is not a 32-byte resource key or `commitment` is not 32 bytes.
  */
 export function stealthUtxoSubstateId(resourceAddress: string, commitment: Uint8Array): string {
+  assertByteLength(commitment, SCALAR_LENGTH, "stealthUtxoSubstateId commitment");
+  if (!resourceAddress.startsWith("resource_") && resourceAddress.includes("_")) {
+    throw new InvalidArgumentError(
+      `stealthUtxoSubstateId: expected a "resource_" prefix or bare 64-char hex resource key, got "${resourceAddress}"`,
+    );
+  }
   const resourceHex = resourceAddress.startsWith("resource_")
     ? resourceAddress.slice("resource_".length)
     : resourceAddress;
-  return `${UTXO_ID_PREFIX}_${resourceHex}_${toHexStr(commitment)}`;
+  if (resourceHex.length !== COMMITMENT_HEX_LENGTH || !isHex(resourceHex)) {
+    throw new InvalidArgumentError(
+      `stealthUtxoSubstateId: resourceAddress must be 32 bytes (${COMMITMENT_HEX_LENGTH} hex chars), got ${resourceHex.length}`,
+    );
+  }
+  return `${UTXO_ID_PREFIX}_${resourceHex.toLowerCase()}_${toHexStr(commitment)}`;
 }
-
-/** Number of hex characters in a 32-byte commitment. */
-const COMMITMENT_HEX_LENGTH = SCALAR_LENGTH * 2;
 
 /** True if `value` is a `{ Utxo: Utxo }` arm of the {@link SubstateValue} union. */
 function isUtxoSubstate(value: SubstateValue): value is { Utxo: Utxo } {
@@ -77,7 +91,7 @@ export function commitmentOf(substateId: string): Uint8Array | null {
     return null;
   }
   const [, resourceHex, commitmentHex] = parts;
-  if (!isHex(resourceHex)) {
+  if (resourceHex.length !== COMMITMENT_HEX_LENGTH || !isHex(resourceHex)) {
     return null;
   }
   if (commitmentHex.length !== COMMITMENT_HEX_LENGTH || !isHex(commitmentHex)) {

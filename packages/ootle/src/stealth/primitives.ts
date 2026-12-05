@@ -168,6 +168,8 @@ export interface OutputInit {
   minimumValuePromise?: bigint;
 }
 
+const U64_MAX = (1n << 64n) - 1n;
+
 /**
  * Assert the invariants every {@link Output} must hold before it reaches the crypto seam.
  *
@@ -176,8 +178,8 @@ export interface OutputInit {
  *
  * @param output - The output fields to check.
  * @param context - Prefix for error messages (e.g. `"Output"`).
- * @throws {InvalidArgumentError} if `amount <= 0n`, `minimumValuePromise` is outside
- *   `[0n, amount]`, or `resourceViewKey` (when present) is not 32 bytes.
+ * @throws {InvalidArgumentError} if `amount <= 0n`, `amount > u64::MAX`, `minimumValuePromise`
+ *   is outside `[0n, amount]`, or `resourceViewKey` (when present) is not 32 bytes.
  */
 export function assertValidOutput(
   output: Pick<Output, "amount" | "minimumValuePromise" | "resourceViewKey">,
@@ -185,6 +187,9 @@ export function assertValidOutput(
 ): void {
   if (output.amount <= 0n) {
     throw new InvalidArgumentError(`${context} amount must be > 0, got ${output.amount}`);
+  }
+  if (output.amount > U64_MAX) {
+    throw new InvalidArgumentError(`${context} amount overflows u64: ${output.amount}`);
   }
   if (output.minimumValuePromise < 0n || output.minimumValuePromise > output.amount) {
     throw new InvalidArgumentError(

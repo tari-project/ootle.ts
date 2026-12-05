@@ -3,8 +3,9 @@
 
 import type { IndexerGetSubstateResponse, OutputBody, SubstateValue, Utxo } from "@tari-project/ootle-ts-bindings";
 import { describe, expect, it } from "vitest";
-import { toHexStr } from "../helpers/hex";
-import { commitmentOf, parseSubstateUtxo } from "./substate-parse";
+import { InvalidArgumentError } from "../errors";
+import { fromHexStr, toHexStr } from "../helpers/hex";
+import { commitmentOf, parseSubstateUtxo, stealthUtxoSubstateId } from "./substate-parse";
 import { encodeForTest } from "../test/encoded";
 
 // 64 hex chars = 32 bytes.
@@ -109,5 +110,21 @@ describe("parseSubstateUtxo", () => {
       is_frozen: false,
     });
     expect(parseSubstateUtxo(substate, `component_${RESOURCE_HEX}`)).toBeNull();
+  });
+
+  it("rejects UTXO ids whose resource segment is not 32 bytes (64 hex chars)", () => {
+    expect(commitmentOf(`utxo_deadbeef_${COMMITMENT_HEX}`)).toBeNull();
+  });
+});
+
+describe("stealthUtxoSubstateId", () => {
+  it("normalizes uppercase resource hex and validates 32-byte resource + commitment lengths", () => {
+    const commitment = fromHexStr(COMMITMENT_HEX);
+    const upperResource = `resource_${"AB".repeat(32)}`;
+    expect(stealthUtxoSubstateId(upperResource, commitment)).toBe(`utxo_${"ab".repeat(32)}_${COMMITMENT_HEX}`);
+
+    expect(() => stealthUtxoSubstateId(`component_${RESOURCE_HEX}`, commitment)).toThrow(InvalidArgumentError);
+    expect(() => stealthUtxoSubstateId("resource_deadbeef", commitment)).toThrow(InvalidArgumentError);
+    expect(() => stealthUtxoSubstateId(`resource_${RESOURCE_HEX}`, new Uint8Array(31))).toThrow(InvalidArgumentError);
   });
 });

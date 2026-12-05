@@ -93,6 +93,7 @@ describe("generateOutputsStatement", () => {
 
   it.each<[string, Partial<Output>, RegExp]>([
     ["amount 0n", { amount: 0n }, /specs\[1\] amount must be > 0, got 0/],
+    ["amount > u64", { amount: 1n << 64n }, /specs\[1\] amount overflows u64/],
     ["negative minimumValuePromise", { minimumValuePromise: -1n }, /specs\[1\] minimumValuePromise must be in/],
     ["minimumValuePromise > amount", { minimumValuePromise: 1_001n }, /specs\[1\] minimumValuePromise must be in/],
     [
@@ -109,6 +110,60 @@ describe("generateOutputsStatement", () => {
       InvalidArgumentError,
     );
     await expect(generateOutputsStatement(crypto, [outputSpec(1_000n), bad], null)).rejects.toThrow(message);
+    expect(generate).not.toHaveBeenCalled();
+  });
+
+  it("rejects mixed resourceAddress or mismatched resourceViewKey across specs before calling crypto", async () => {
+    const crypto = new FakeStealthCrypto();
+    const generate = vi.spyOn(crypto, "generateOutputsStatement");
+    const otherResource = "resource_" + "ef".repeat(32);
+
+    await expect(
+      generateOutputsStatement(
+        crypto,
+        [
+          outputSpec(500n),
+          createOutput({ destination: TEST_ACCOUNT_ADDRESS, amount: 500n, resourceAddress: otherResource }),
+        ],
+        null,
+      ),
+    ).rejects.toThrow(InvalidArgumentError);
+
+    const viewKeyA = new Uint8Array(32).fill(1);
+    const viewKeyB = new Uint8Array(32).fill(2);
+    await expect(
+      generateOutputsStatement(
+        crypto,
+        [
+          createOutput({
+            destination: TEST_ACCOUNT_ADDRESS,
+            amount: 500n,
+            resourceAddress: XTR_RESOURCE,
+            resourceViewKey: viewKeyA,
+          }),
+          createOutput({
+            destination: TEST_ACCOUNT_ADDRESS,
+            amount: 500n,
+            resourceAddress: XTR_RESOURCE,
+            resourceViewKey: viewKeyB,
+          }),
+        ],
+        null,
+      ),
+    ).rejects.toThrow(/resourceViewKey/);
+    expect(generate).not.toHaveBeenCalled();
+  });
+
+  it("rejects non-positive revealed output amount or malformed receiver before calling crypto", async () => {
+    const crypto = new FakeStealthCrypto();
+    const generate = vi.spyOn(crypto, "generateOutputsStatement");
+
+    await expect(
+      generateOutputsStatement(crypto, [outputSpec(500n)], { amount: 0n, receiver: new Uint8Array(32).fill(7) }),
+    ).rejects.toThrow(InvalidArgumentError);
+    await expect(
+      generateOutputsStatement(crypto, [outputSpec(500n)], { amount: 100n, receiver: new Uint8Array(31) }),
+    ).rejects.toThrow(/revealed\.receiver must be 32 bytes/);
     expect(generate).not.toHaveBeenCalled();
   });
 });
