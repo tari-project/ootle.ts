@@ -5,9 +5,11 @@
 // methods (`addStealthSignature`, `getViewSecret` happy paths) live in
 // `secret-key-wallet.stealth.test.ts` — keep the file split intentional.
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { InvalidArgumentError, TransactionBuilder, WalletError, fromHexStr, toHexStr } from "@tari-project/ootle";
 import {
+  OotlePublicKey,
+  OotleSecretKey,
   attachTransactionSignature,
   generateKeypair,
   generateOotleAddress,
@@ -54,6 +56,19 @@ describe("SecretKeyWallet.randomWithViewKey", () => {
 
     expect(toHexStr(await wallet.getPublicKey())).toBe(originalHex);
   });
+
+  it("deterministically frees WASM OotleSecretKey and OotlePublicKey handles on construction", () => {
+    const skFree = vi.spyOn(OotleSecretKey.prototype, "free");
+    const pkFree = vi.spyOn(OotlePublicKey.prototype, "free");
+    try {
+      SecretKeyWallet.randomWithViewKey(TEST_NETWORK);
+      expect(skFree).toHaveBeenCalledTimes(1);
+      expect(pkFree).toHaveBeenCalledTimes(1);
+    } finally {
+      skFree.mockRestore();
+      pkFree.mockRestore();
+    }
+  });
 });
 
 describe("SecretKeyWallet.fromSecretKey", () => {
@@ -80,6 +95,11 @@ describe("SecretKeyWallet.fromSecretKey", () => {
   it("rejects a non-32-byte secret with InvalidArgumentError carrying `must be 32 bytes`", () => {
     expect(() => SecretKeyWallet.fromSecretKey(new Uint8Array(31), TEST_NETWORK)).toThrow(InvalidArgumentError);
     expect(() => SecretKeyWallet.fromSecretKey(new Uint8Array(31), TEST_NETWORK)).toThrow(/must be 32 bytes, got 31/);
+  });
+
+  it("rejects a non-canonical 32-byte Ristretto scalar with InvalidArgumentError", () => {
+    const nonCanonical = new Uint8Array(32).fill(0xff);
+    expect(() => SecretKeyWallet.fromSecretKey(nonCanonical, TEST_NETWORK)).toThrow(InvalidArgumentError);
   });
 
   it("derives a valid address when a view secret is supplied", async () => {

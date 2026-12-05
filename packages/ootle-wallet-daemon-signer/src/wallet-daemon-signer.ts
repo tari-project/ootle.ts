@@ -1,17 +1,137 @@
 //   Copyright 2024 The Tari Project
 //   SPDX-License-Identifier: BSD-3-Clause
 
-import type { TransactionSignature, UnsignedTransactionV1 } from "@tari-project/ootle-ts-bindings";
-import { WalletDaemonClient } from "@tari-project/wallet_jrpc_client";
+import type { Instruction, TransactionSignature, UnsignedTransactionV1 } from "@tari-project/ootle-ts-bindings";
+import { WalletDaemonClient, isApiKey } from "@tari-project/wallet_jrpc_client";
 import {
+  InvalidArgumentError,
+  OotleError,
   type Signer,
   SignerError,
   assertByteLength,
   canonicalAuthorizers,
   fromHexStr,
+  isStealthTransferInstruction,
   toHexStr,
 } from "@tari-project/ootle";
 import { authenticate, type AuthOptions } from "./auth";
+
+const RAW_JSON_KEY = "__ootleRawJson";
+
+/**
+ * Normalize a wallet daemon base or endpoint URL for `WalletDaemonClient.usingFetchTransport`.
+ *
+ * `tari_ootle_walletd` mounts JSON-RPC at `/json_rpc` (and `/json-rpc`), while serving the web UI
+ * HTML fallback at `/`. When a caller supplies a bare origin (`"http://localhost:18103"` or
+ * `"http://localhost:18103/"`), append `/json_rpc` so requests reach the JSON-RPC handler rather
+ * than receiving `200 OK` HTML. Explicit non-root paths (`/json_rpc`, `/json-rpc`, reverse-proxy
+ * subpaths) are preserved verbatim.
+ */
+function normalizeDaemonUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (trimmed.length === 0) {
+    throw new InvalidArgumentError("WalletDaemonSigner: url must be a non-empty string");
+  }
+  if (trimmed === "/") {
+    return "/json_rpc";
+  }
+  if (trimmed.startsWith("/")) {
+    return trimmed;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch (cause) {
+    throw new InvalidArgumentError(`WalletDaemonSigner: invalid daemon URL "${trimmed}"`, { cause });
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new InvalidArgumentError(
+      `WalletDaemonSigner: unsupported URL protocol "${parsed.protocol}" (expected http: or https:)`,
+    );
+  }
+  if (parsed.pathname === "/") {
+    parsed.pathname = "/json_rpc";
+    return parsed.toString();
+  }
+  return trimmed;
+}
+
+function validateNonEmptyToken(token: string, context: string): string {
+  const trimmed = token.trim();
+  if (trimmed.length === 0) {
+    throw new InvalidArgumentError(`${context}: authToken must be a non-empty string`);
+  }
+  return trimmed;
+}
+
+/**
+ * Parse a raw-JSON stealth statement fragment into a structured JS value while preserving bare
+ * integers outside `Number.MAX_SAFE_INTEGER` as `bigint` (which `WalletDaemonClient`'s transport
+ * serializes losslessly as decimal strings accepted by `ootle_serde::str_number`).
+ */
+function parseLosslessJsonFragment(fragment: string): unknown {
+  let tag = "__ootleBigInt_";
+  while (fragment.includes(tag)) {
+    tag += "x_";
+  }
+  const tagged = fragment.replace(
+    /("(?:\\.|[^"\\])*")|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/g,
+    (match, strLiteral: string | undefined, numLiteral: string | undefined) => {
+      if (strLiteral !== undefined || numLiteral === undefined || !/^-?\d+$/.test(numLiteral)) {
+        return match;
+      }
+      return Number.isSafeInteger(Number(numLiteral)) ? match : `"${tag}${numLiteral}"`;
+    },
+  );
+  return JSON.parse(tagged, (_key, value: unknown) =>
+    typeof value === "string" && value.startsWith(tag) ? BigInt(value.slice(tag.length)) : value,
+  );
+}
+
+function hasRawStatementCarrier(instruction: Instruction): boolean {
+  if (!isStealthTransferInstruction(instruction)) {
+    return false;
+  }
+  const stmt = instruction.StealthTransfer.statement as unknown;
+  return typeof stmt === "object" && stmt !== null && RAW_JSON_KEY in stmt;
+}
+
+function unwrapInstructionCarrier(instruction: Instruction): Instruction {
+  if (!hasRawStatementCarrier(instruction) || !isStealthTransferInstruction(instruction)) {
+    return instruction;
+  }
+  const raw = (instruction.StealthTransfer.statement as unknown as Record<string, string>)[RAW_JSON_KEY];
+  return {
+    StealthTransfer: {
+      ...instruction.StealthTransfer,
+      statement: parseLosslessJsonFragment(raw) as typeof instruction.StealthTransfer.statement,
+    },
+  };
+}
+
+/**
+ * Unwrap any `__ootleRawJson` stealth statement carriers before handing `unsignedTx` to
+ * `WalletDaemonClient.sendRequest`; returns `unsignedTx` unchanged by reference when none exist.
+ */
+function unwrapRawFragmentsForJrpc(unsignedTx: UnsignedTransactionV1): UnsignedTransactionV1 {
+  const hasFeeCarrier =
+    Array.isArray(unsignedTx.fee_instructions) && unsignedTx.fee_instructions.some(hasRawStatementCarrier);
+  const hasMainCarrier = Array.isArray(unsignedTx.instructions) && unsignedTx.instructions.some(hasRawStatementCarrier);
+  if (!hasFeeCarrier && !hasMainCarrier) {
+    return unsignedTx;
+  }
+  return {
+    ...unsignedTx,
+    fee_instructions: hasFeeCarrier
+      ? unsignedTx.fee_instructions.map(unwrapInstructionCarrier)
+      : unsignedTx.fee_instructions,
+    instructions: hasMainCarrier ? unsignedTx.instructions.map(unwrapInstructionCarrier) : unsignedTx.instructions,
+  };
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
 
 export interface WalletDaemonSignerOptions {
   /** Base URL of the wallet daemon HTTP endpoint, e.g. "http://localhost:18103" */
@@ -56,8 +176,13 @@ export class WalletDaemonSigner implements Signer {
    * Prefer `connect()` for eager validation and automatic authentication.
    */
   public static new(options: WalletDaemonSignerOptions & { authToken: string }): WalletDaemonSigner {
-    const client = WalletDaemonClient.usingFetchTransport(options.url);
-    client.setToken(options.authToken);
+    const url = normalizeDaemonUrl(options.url);
+    const token = validateNonEmptyToken(options.authToken, "WalletDaemonSigner.new");
+    const client = WalletDaemonClient.usingFetchTransport(url);
+    if (isApiKey(token)) {
+      client.setReauthenticationEnabled(false);
+    }
+    client.setToken(token);
     return new WalletDaemonSigner(client);
   }
 
@@ -69,16 +194,26 @@ export class WalletDaemonSigner implements Signer {
    * registration or login flow.
    */
   public static async connect(options: WalletDaemonSignerOptions & AuthOptions): Promise<WalletDaemonSigner> {
-    const client = WalletDaemonClient.usingFetchTransport(options.url);
+    const url = normalizeDaemonUrl(options.url);
+    const explicitToken =
+      options.authToken !== undefined
+        ? validateNonEmptyToken(options.authToken, "WalletDaemonSigner.connect")
+        : undefined;
+    const client = WalletDaemonClient.usingFetchTransport(url);
 
-    if (options.authToken) {
-      client.setToken(options.authToken);
-    } else {
-      const token = await authenticate(client, options);
-      client.setToken(token);
+    const token = explicitToken ?? (await authenticate(client, options));
+    if (!token || token.trim().length === 0) {
+      throw new SignerError("WalletDaemonSigner.connect: authentication returned an empty token");
     }
 
-    client.setReauthenticationEnabled(true);
+    const apiKey = isApiKey(token);
+    if (apiKey) {
+      client.setReauthenticationEnabled(false);
+    }
+    client.setToken(token);
+    if (!apiKey) {
+      client.setReauthenticationEnabled(true);
+    }
 
     const signer = new WalletDaemonSigner(client);
     await signer.fetchAccountInfo();
@@ -119,12 +254,27 @@ export class WalletDaemonSigner implements Signer {
     authorizers: Uint8Array[],
   ): Promise<TransactionSignature[]> {
     assertByteLength(sealPublicKey, 32, "WalletDaemonSigner.signTransaction sealPublicKey");
-    const response = await this.client.sendRequest<{ signatures: TransactionSignature[] }>("transactions.sign", {
-      transaction: unsignedTx,
-      seal_public_key: toHexStr(sealPublicKey),
-      authorizers: canonicalAuthorizers(authorizers).map(toHexStr),
-    });
-    return response.signatures;
+    const canonicalHexAuthorizers = canonicalAuthorizers(authorizers).map(toHexStr);
+    const wireTx = unwrapRawFragmentsForJrpc(unsignedTx);
+
+    let response: { signatures?: unknown };
+    try {
+      response = await this.client.sendRequest<{ signatures?: unknown }>("transactions.sign", {
+        transaction: wireTx,
+        seal_public_key: toHexStr(sealPublicKey),
+        authorizers: canonicalHexAuthorizers,
+      });
+    } catch (cause) {
+      if (cause instanceof OotleError) {
+        throw cause;
+      }
+      throw new SignerError(`WalletDaemonSigner.signTransaction failed: ${errorMessage(cause)}`, { cause });
+    }
+
+    if (!response || !Array.isArray(response.signatures)) {
+      throw new SignerError("WalletDaemonSigner.signTransaction: daemon response missing signatures array");
+    }
+    return response.signatures as TransactionSignature[];
   }
 
   /**

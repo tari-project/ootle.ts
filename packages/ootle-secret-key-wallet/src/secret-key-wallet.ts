@@ -10,8 +10,11 @@ import {
   publicKeyFromSecretKey,
 } from "@tari-project/ootle-wasm";
 import {
+  InvalidArgumentError,
   Network,
+  OotleError,
   Signer,
+  SignerError,
   WalletError,
   assertByteLength,
   encodeAuthorizerSet,
@@ -23,6 +26,32 @@ import {
  * interface so this package never imports the internal `stealth/` module directly.
  */
 type AddStealthSignatureCtx = Parameters<NonNullable<Signer["addStealthSignature"]>>[3];
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function deriveOwnerPublicKey(ownerSecretKey: Uint8Array, context: string): Uint8Array {
+  try {
+    return publicKeyFromSecretKey(ownerSecretKey);
+  } catch (cause) {
+    throw new InvalidArgumentError(`${context}: ${errorMessage(cause)}`, { cause });
+  }
+}
+
+function deriveViewPublicKey(ownerSecretKey: Uint8Array, viewOnlySecret: Uint8Array, context: string): Uint8Array {
+  let pubKeys;
+  try {
+    pubKeys = ootlePublicKeyFromSecretKey(ownerSecretKey, viewOnlySecret);
+  } catch (cause) {
+    throw new InvalidArgumentError(`${context}: ${errorMessage(cause)}`, { cause });
+  }
+  try {
+    return pubKeys.view_key;
+  } finally {
+    pubKeys.free();
+  }
+}
 
 /**
  * A local signer that holds a secret key (and optional view-only key) in memory,
@@ -62,16 +91,30 @@ export class SecretKeyWallet implements Signer {
    */
   public static randomWithViewKey(network: Network): SecretKeyWallet {
     const secretKeys = generateOotleSecretKey();
-    const pubKeys = ootlePublicKeyFromSecretKey(secretKeys.owner_key, secretKeys.view_key);
-    return new SecretKeyWallet(secretKeys.owner_key, pubKeys.owner_key, network, secretKeys.view_key, pubKeys.view_key);
+    let ownerSecret: Uint8Array | undefined;
+    let viewSecret: Uint8Array | undefined;
+    try {
+      ownerSecret = secretKeys.owner_key;
+      viewSecret = secretKeys.view_key;
+      const pubKeys = ootlePublicKeyFromSecretKey(ownerSecret, viewSecret);
+      try {
+        return new SecretKeyWallet(ownerSecret, pubKeys.owner_key, network, viewSecret, pubKeys.view_key);
+      } finally {
+        pubKeys.free();
+      }
+    } finally {
+      secretKeys.free();
+      ownerSecret?.fill(0);
+      viewSecret?.fill(0);
+    }
   }
 
   /**
-   * Creates a wallet from an existing hex-encoded account secret key.
-   * The public key is derived via `wasm.derivePublicKey`.
+   * Creates a wallet from an existing 32-byte account secret key.
+   * The public key is derived via `publicKeyFromSecretKey`.
    *
    * @throws {InvalidArgumentError} if `ownerSecretKey` (or `viewOnlySecret`, when
-   *   supplied) is not exactly 32 bytes.
+   *   supplied) is not a canonical 32-byte Ristretto scalar.
    */
   public static fromSecretKey(
     ownerSecretKey: Uint8Array,
@@ -82,9 +125,11 @@ export class SecretKeyWallet implements Signer {
     if (viewOnlySecret !== undefined) {
       assertByteLength(viewOnlySecret, 32, "SecretKeyWallet.fromSecretKey viewOnlySecret");
     }
-    const ownerPublicKey = publicKeyFromSecretKey(ownerSecretKey);
+    const ownerPublicKey = deriveOwnerPublicKey(ownerSecretKey, "SecretKeyWallet.fromSecretKey ownerSecretKey");
     const viewOnlyPublicKey =
-      viewOnlySecret !== undefined ? ootlePublicKeyFromSecretKey(ownerSecretKey, viewOnlySecret).view_key : null;
+      viewOnlySecret !== undefined
+        ? deriveViewPublicKey(ownerSecretKey, viewOnlySecret, "SecretKeyWallet.fromSecretKey viewOnlySecret")
+        : null;
     return new SecretKeyWallet(ownerSecretKey, ownerPublicKey, network, viewOnlySecret ?? null, viewOnlyPublicKey);
   }
 
@@ -93,7 +138,8 @@ export class SecretKeyWallet implements Signer {
    * Use this overload if you already have both keys (e.g. from key storage).
    *
    * @throws {InvalidArgumentError} if `ownerSecretKey`, `ownerPublicKey`, or
-   *   `viewOnlySecret` (when supplied) is not exactly 32 bytes.
+   *   `viewOnlySecret` (when supplied) is not 32 bytes, or if deriving the view
+   *   public key rejects a non-canonical scalar.
    */
   public static fromKeypair(
     ownerSecretKey: Uint8Array,
@@ -107,12 +153,14 @@ export class SecretKeyWallet implements Signer {
       assertByteLength(viewOnlySecret, 32, "SecretKeyWallet.fromKeypair viewOnlySecret");
     }
     const viewOnlyPublicKey =
-      viewOnlySecret !== undefined ? ootlePublicKeyFromSecretKey(ownerSecretKey, viewOnlySecret).view_key : null;
+      viewOnlySecret !== undefined
+        ? deriveViewPublicKey(ownerSecretKey, viewOnlySecret, "SecretKeyWallet.fromKeypair viewOnlySecret")
+        : null;
     return new SecretKeyWallet(ownerSecretKey, ownerPublicKey, network, viewOnlySecret ?? null, viewOnlyPublicKey);
   }
 
   /**
-   * @throws {WalletError} when the view-only key has not been set on this wallet.
+   * @throws {WalletError} when the view-only key has not been set on this wallet or address encoding fails.
    */
   public async getAddress(): Promise<string> {
     if (!this.viewOnlyPublicKey) {
@@ -121,8 +169,11 @@ export class SecretKeyWallet implements Signer {
           "or pass a `viewOnlySecret` to SecretKeyWallet.fromKeypair() / SecretKeyWallet.fromSecretKey().",
       );
     }
-    const address = generateOotleAddress(this.ownerPublicKey, this.viewOnlyPublicKey, this.network);
-    return Promise.resolve(address);
+    try {
+      return generateOotleAddress(this.ownerPublicKey, this.viewOnlyPublicKey, this.network);
+    } catch (cause) {
+      throw new WalletError(`SecretKeyWallet.getAddress failed: ${errorMessage(cause)}`, { cause });
+    }
   }
 
   public async getPublicKey(): Promise<Uint8Array> {
@@ -181,20 +232,29 @@ export class SecretKeyWallet implements Signer {
     assertByteLength(publicNonce, 32, "SecretKeyWallet.addStealthSignature publicNonce");
     assertByteLength(sealPublicKey, 32, "SecretKeyWallet.addStealthSignature sealPublicKey");
     assertByteLength(ctx.viewSecret, 32, "SecretKeyWallet.addStealthSignature viewSecret");
+    const authorizerBytes = encodeAuthorizerSet(ctx.authorizers);
     const oneTimeSpendKey = await ctx.crypto.stealthDhSecret(
       this.network,
       this.ownerSecretKey,
       ctx.viewSecret,
       publicNonce,
     );
-    const signedJson = addTransactionSigner(
-      unsignedJson,
-      oneTimeSpendKey,
-      sealPublicKey,
-      encodeAuthorizerSet(ctx.authorizers),
-    );
-    const parsed = JSON.parse(signedJson) as { signatures: TransactionSignature[] };
-    return parsed.signatures[parsed.signatures.length - 1];
+    try {
+      assertByteLength(oneTimeSpendKey, 32, "SecretKeyWallet.addStealthSignature oneTimeSpendKey");
+      let signedJson: string;
+      try {
+        signedJson = addTransactionSigner(unsignedJson, oneTimeSpendKey, sealPublicKey, authorizerBytes);
+      } catch (cause) {
+        if (cause instanceof OotleError) {
+          throw cause;
+        }
+        throw new SignerError(`SecretKeyWallet.addStealthSignature failed: ${errorMessage(cause)}`, { cause });
+      }
+      const parsed = JSON.parse(signedJson) as { signatures: TransactionSignature[] };
+      return parsed.signatures[parsed.signatures.length - 1];
+    } finally {
+      oneTimeSpendKey.fill(0);
+    }
   }
 
   public async signTransaction(
@@ -203,12 +263,17 @@ export class SecretKeyWallet implements Signer {
     authorizers: Uint8Array[],
   ): Promise<TransactionSignature[]> {
     assertByteLength(sealPublicKey, 32, "SecretKeyWallet.signTransaction sealPublicKey");
-    const signedJson = addTransactionSigner(
-      serializeUnsignedTx(unsignedTx),
-      this.ownerSecretKey,
-      sealPublicKey,
-      encodeAuthorizerSet(authorizers),
-    );
+    const authorizerBytes = encodeAuthorizerSet(authorizers);
+    const unsignedJson = serializeUnsignedTx(unsignedTx);
+    let signedJson: string;
+    try {
+      signedJson = addTransactionSigner(unsignedJson, this.ownerSecretKey, sealPublicKey, authorizerBytes);
+    } catch (cause) {
+      if (cause instanceof OotleError) {
+        throw cause;
+      }
+      throw new SignerError(`SecretKeyWallet.signTransaction failed: ${errorMessage(cause)}`, { cause });
+    }
     const parsed = JSON.parse(signedJson) as { signatures: TransactionSignature[] };
     return parsed.signatures;
   }

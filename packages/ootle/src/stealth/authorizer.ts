@@ -48,11 +48,12 @@ import type { SealKeypair } from "../transaction";
 import type { Signer } from "../signer";
 import type { OotleWallet, TransactionAuthorization } from "../wallet";
 import { fromHexStr, toHexStr } from "../helpers/hex";
+import { assertByteLength } from "../helpers/bytes";
 import { CryptoBridgeError, InvalidArgumentError, KeyProviderNotFoundError, SignerError, WalletError } from "../errors";
 import { signBalanceProof } from "./balance-proof";
 import type { StealthCryptoProvider } from "./crypto-provider";
 import { WasmStealthCrypto } from "./wasm-crypto";
-import { Mask } from "./primitives";
+import { Mask, SCALAR_LENGTH } from "./primitives";
 import type { StealthInput } from "./statements";
 import { StealthTransferStatement } from "./statements";
 import { parseSubstateUtxo, stealthUtxoSubstateId } from "./substate-parse";
@@ -126,9 +127,13 @@ export class WalletStealthAuthorizer {
     spec: StealthTransferSpec,
     options: WalletStealthAuthorizerOptions = {},
   ): WalletStealthAuthorizer {
+    const viewSecret =
+      options.viewSecret !== undefined
+        ? new Uint8Array(assertByteLength(options.viewSecret, SCALAR_LENGTH, "WalletStealthAuthorizer viewSecret"))
+        : undefined;
     const crypto = options.crypto ?? new WasmStealthCrypto(spec.unsignedTx.network as Network);
     const mustSign = options.mustSignWithAccountKey ?? true;
-    return new WalletStealthAuthorizer(wallet, spec, crypto, mustSign, options.viewSecret);
+    return new WalletStealthAuthorizer(wallet, spec, crypto, mustSign, viewSecret);
   }
 
   /**
@@ -203,15 +208,16 @@ export class WalletStealthAuthorizer {
    */
   private async resolveViewSecret(): Promise<Uint8Array> {
     if (this.viewSecret !== undefined) {
-      return this.viewSecret;
+      return new Uint8Array(this.viewSecret);
     }
     const signer = this.wallet.getKeyProvider(await this.safeDefaultAddress());
     if (signer?.getViewSecret !== undefined) {
       // Presence of `getViewSecret` does not mean it can deliver one — `WalletDaemonSigner`
       // defines the method but always rejects (daemon stealth is server-side). On rejection,
       // surface the actionable `{ viewSecret }` guidance, preserving the signer's reason as `cause`.
+      let derived: Uint8Array;
       try {
-        return await signer.getViewSecret();
+        derived = await signer.getViewSecret();
       } catch (cause) {
         // A `WalletError` is already an actionable SDK error (e.g. `SecretKeyWallet`'s
         // "View-only key not set") — pass it through so callers switching on its type/message
@@ -226,6 +232,9 @@ export class WalletStealthAuthorizer {
           { cause },
         );
       }
+      return new Uint8Array(
+        assertByteLength(derived, SCALAR_LENGTH, "WalletStealthAuthorizer default signer viewSecret"),
+      );
     }
     throw new WalletError(
       "WalletStealthAuthorizer: spending stealth inputs needs a view secret to unblind them, but none was " +
@@ -365,11 +374,15 @@ export class AuthorizedTransfer {
   private readonly coSignerKeys: Uint8Array[] = [];
   /** The authorizer set, fixed on first use by {@link getAuthorizerPublicKeys}. */
   private authorizerSet?: Uint8Array[];
+  /** In-flight promise fixing {@link authorizerSet}, shared across concurrent callers. */
+  private authorizerSetPromise?: Promise<Uint8Array[]>;
   /**
    * Memoized one-time spend-key authorizations — see {@link createAuthorizations} for the
    * lifecycle and why memoization (not recomputation) is required.
    */
   private cachedAuthorizations?: TransactionAuthorization[];
+  /** In-flight promise for {@link createAuthorizations}, preventing concurrent duplicate nonces. */
+  private authorizationsPromise?: Promise<TransactionAuthorization[]>;
 
   public constructor(params: AuthorizedTransferParams) {
     this.wallet = params.wallet;
@@ -377,12 +390,15 @@ export class AuthorizedTransfer {
     this.spec = params.spec;
     this.resolvedInputs = params.resolvedInputs;
     this.mustSignWithAccountKey = params.mustSignWithAccountKey;
-    this.sealKeypair = params.sealKeypair;
+    this.sealKeypair = {
+      secret_key: new Uint8Array(params.sealKeypair.secret_key),
+      public_key: new Uint8Array(params.sealKeypair.public_key),
+    };
   }
 
-  /** The shared seal signer public key (fixed for this transfer's lifetime). */
+  /** The shared seal signer public key (defensive copy, fixed for this transfer's lifetime). */
   public getSealPublicKey(): Uint8Array {
-    return this.sealKeypair.public_key;
+    return new Uint8Array(this.sealKeypair.public_key);
   }
 
   /**
@@ -394,15 +410,18 @@ export class AuthorizedTransfer {
    * and its signature is handed back via {@link addSignature}.
    *
    * @throws {WalletError} if the authorizer set is already fixed.
+   * @throws {InvalidArgumentError} if `publicKey` is not 32 bytes.
    */
   public addAuthorizer(publicKey: Uint8Array): this {
-    if (this.authorizerSet !== undefined) {
+    if (this.authorizerSet !== undefined || this.authorizerSetPromise !== undefined) {
       throw new WalletError(
         "AuthorizedTransfer.addAuthorizer: the authorizer set is already fixed; declare co-signers before " +
           "getAuthorizerPublicKeys(), createAuthorizations() or seal()",
       );
     }
-    this.coSignerKeys.push(publicKey);
+    this.coSignerKeys.push(
+      new Uint8Array(assertByteLength(publicKey, SCALAR_LENGTH, "AuthorizedTransfer.addAuthorizer publicKey")),
+    );
     return this;
   }
 
@@ -413,14 +432,29 @@ export class AuthorizedTransfer {
    */
   public async getAuthorizerPublicKeys(): Promise<Uint8Array[]> {
     if (this.authorizerSet === undefined) {
-      const accountKeys = this.mustSignWithAccountKey ? await this.wallet.getAuthorizerPublicKeys() : [];
-      this.authorizerSet = canonicalAuthorizers([
-        ...accountKeys,
-        ...this.resolvedInputs.map((r) => r.oneTimePublicKey),
-        ...this.coSignerKeys,
-      ]);
+      if (this.authorizerSetPromise === undefined) {
+        const promise = (async () => {
+          const accountKeys = this.mustSignWithAccountKey ? await this.wallet.getAuthorizerPublicKeys() : [];
+          const fixed = canonicalAuthorizers([
+            ...accountKeys,
+            ...this.resolvedInputs.map((r) => r.oneTimePublicKey),
+            ...this.coSignerKeys,
+          ]).map((k) => new Uint8Array(k));
+          this.authorizerSet = fixed;
+          return fixed;
+        })();
+        this.authorizerSetPromise = promise;
+        promise
+          .finally(() => {
+            if (this.authorizerSetPromise === promise) {
+              this.authorizerSetPromise = undefined;
+            }
+          })
+          .catch(() => {});
+      }
+      await this.authorizerSetPromise;
     }
-    return this.authorizerSet;
+    return (this.authorizerSet as Uint8Array[]).map((k) => new Uint8Array(k));
   }
 
   /** The hydrated, post-`prepare` spec (balance proof filled, instruction patched). */
@@ -454,10 +488,25 @@ export class AuthorizedTransfer {
    *   stealth signatures (lacks `addStealthSignature`).
    */
   public async createAuthorizations(): Promise<TransactionAuthorization[]> {
-    if (this.cachedAuthorizations === undefined) {
-      this.cachedAuthorizations = await this.computeAuthorizations();
+    if (this.cachedAuthorizations !== undefined) {
+      return this.cachedAuthorizations;
     }
-    return this.cachedAuthorizations;
+    if (this.authorizationsPromise !== undefined) {
+      return this.authorizationsPromise;
+    }
+    const promise = this.computeAuthorizations().then((auths) => {
+      this.cachedAuthorizations = auths;
+      return auths;
+    });
+    this.authorizationsPromise = promise;
+    promise
+      .finally(() => {
+        if (this.authorizationsPromise === promise) {
+          this.authorizationsPromise = undefined;
+        }
+      })
+      .catch(() => {});
+    return promise;
   }
 
   /**

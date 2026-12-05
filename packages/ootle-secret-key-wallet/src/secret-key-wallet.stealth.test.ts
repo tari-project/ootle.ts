@@ -202,4 +202,35 @@ describe("SecretKeyWallet.addStealthSignature", () => {
       }),
     ).rejects.toThrow(InvalidArgumentError);
   });
+
+  it("zeroizes the transient derived oneTimeSpendKey buffer after signing and on signing failure", async () => {
+    const { wallet, ownerSecret } = walletWithSecret();
+    const unsignedJson = makeUnsignedJson();
+    const sealPublicKey = await wallet.getPublicKey();
+    const baseCtx = cryptoCtx(ownerSecret, VIEW_SECRET);
+
+    const derivedBuffers: Uint8Array[] = [];
+    const trackingCtx = {
+      ...baseCtx,
+      crypto: {
+        stealthDhSecret: async (
+          network: number,
+          ownerSecretKey: Uint8Array,
+          viewSecretKey: Uint8Array,
+          publicNonce: Uint8Array,
+        ): Promise<Uint8Array> => {
+          const derived = await baseCtx.crypto.stealthDhSecret(network, ownerSecretKey, viewSecretKey, publicNonce);
+          derivedBuffers.push(derived);
+          return derived;
+        },
+      },
+    };
+
+    await wallet.addStealthSignature(unsignedJson, PUBLIC_NONCE, sealPublicKey, trackingCtx);
+    await expect(wallet.addStealthSignature("not-json", PUBLIC_NONCE, sealPublicKey, trackingCtx)).rejects.toThrow();
+
+    expect(derivedBuffers).toHaveLength(2);
+    expect(derivedBuffers[0].every((b) => b === 0)).toBe(true);
+    expect(derivedBuffers[1].every((b) => b === 0)).toBe(true);
+  });
 });
