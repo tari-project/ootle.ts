@@ -507,6 +507,97 @@ describe("TransactionBuilder validity window and nonce", () => {
     expect(updated.inputs).toEqual([{ substate_id: sharedComponent, version: 2, is_write: true }]);
     expect(prior.inputs).toEqual([{ substate_id: sharedComponent, version: 2, is_write: false }]);
   });
+
+  it("withFeeInstructionsBuilder remaps { Blob } InstructionArg indices in CallFunction, CallMethod, and UpdateComponentTemplate when nested blobs are present", () => {
+    const innerTxWithBlobs = {
+      ...TransactionBuilder.new(TEST_NETWORK, TEST_MAX_EPOCH).buildUnsignedTransaction(),
+      blobs: ["ZmVlLTA=", "ZmVlLTE="],
+      instructions: [
+        {
+          CallFunction: {
+            address: "11".repeat(32),
+            function: "sponsor_fee",
+            args: [{ Blob: 0 }, { Literal: "1864" }],
+          },
+        },
+        {
+          CallMethod: {
+            call: { Address: TEST_ACCOUNT_ADDRESS },
+            method: "pay_fee_with_payload",
+            args: [{ Blob: 1 }],
+          },
+        },
+        {
+          UpdateComponentTemplate: {
+            component: { Address: TEST_ACCOUNT_ADDRESS },
+            migrate: { name: "migrate_v2", args: [{ Blob: 0 }, { Blob: 1 }] },
+            new_template: "22".repeat(32),
+          },
+        },
+      ] satisfies Instruction[],
+    };
+
+    const merged = TransactionBuilder.new(TEST_NETWORK, TEST_MAX_EPOCH)
+      .publishTemplate("b3V0ZXItMA==")
+      .publishTemplate("b3V0ZXItMQ==")
+      .withFeeInstructionsBuilder((b) => b.withUnsignedTransaction(innerTxWithBlobs))
+      .buildUnsignedTransaction();
+
+    expect(merged.blobs).toEqual(["b3V0ZXItMA==", "b3V0ZXItMQ==", "ZmVlLTA=", "ZmVlLTE="]);
+    expect(merged.fee_instructions).toEqual([
+      {
+        CallFunction: {
+          address: "11".repeat(32),
+          function: "sponsor_fee",
+          args: [{ Blob: 2 }, { Literal: "1864" }],
+        },
+      },
+      {
+        CallMethod: {
+          call: { Address: TEST_ACCOUNT_ADDRESS },
+          method: "pay_fee_with_payload",
+          args: [{ Blob: 3 }],
+        },
+      },
+      {
+        UpdateComponentTemplate: {
+          component: { Address: TEST_ACCOUNT_ADDRESS },
+          migrate: { name: "migrate_v2", args: [{ Blob: 2 }, { Blob: 3 }] },
+          new_template: "22".repeat(32),
+        },
+      },
+    ]);
+  });
+
+  it("withFeeInstructionsBuilder leaves { Blob } args unshifted when the nested fee builder adds no blobs, and rejects >256 total blobs", () => {
+    const tx = TransactionBuilder.new(TEST_NETWORK, TEST_MAX_EPOCH)
+      .publishTemplate("b3V0ZXItMA==")
+      .withFeeInstructionsBuilder((b) =>
+        b.callMethod({ componentAddress: TEST_ACCOUNT_ADDRESS, methodName: "use_outer_blob" }, [{ Blob: 0 }]),
+      )
+      .buildUnsignedTransaction();
+
+    expect(tx.blobs).toEqual(["b3V0ZXItMA=="]);
+    expect(tx.fee_instructions).toEqual([
+      {
+        CallMethod: {
+          call: { Address: TEST_ACCOUNT_ADDRESS },
+          method: "use_outer_blob",
+          args: [{ Blob: 0 }],
+        },
+      },
+    ]);
+
+    const fullBuilder = TransactionBuilder.new(TEST_NETWORK, TEST_MAX_EPOCH);
+    for (let i = 0; i < 256; i++) {
+      fullBuilder.publishTemplate("QUJD");
+    }
+    expect(() => fullBuilder.publishTemplate("QUJD")).toThrow(InvalidArgumentError);
+    expect(() => fullBuilder.withFeeInstructionsBuilder((b) => b.publishTemplate("QUJD"))).toThrow(
+      InvalidArgumentError,
+    );
+    expect(fullBuilder.buildUnsignedTransaction().blobs).toHaveLength(256);
+  });
 });
 
 describe("resolveMaxEpoch", () => {

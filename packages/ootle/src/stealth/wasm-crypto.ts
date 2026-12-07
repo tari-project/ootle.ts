@@ -21,6 +21,7 @@ import {
 import type { StealthCryptoProvider } from "./crypto-provider";
 import { InvalidArgumentError } from "../errors";
 import { assertByteLength } from "../helpers/bytes";
+import { fromHexStr, toHexStr } from "../helpers/hex";
 import { Mask, SCALAR_LENGTH, type DecryptedData, type Output, type RevealedOutput } from "./primitives";
 import {
   BalanceProofSignature,
@@ -156,7 +157,7 @@ export class WasmStealthCrypto implements StealthCryptoProvider {
     // `pay_to_json = null` for that default one-time stealth spend key. Only serialise a
     // non-default spend condition.
     const payToJson = isDefaultPayTo(spec.payTo) ? null : JSON.stringify(spec.payTo);
-    const memoJson = spec.memo !== undefined ? JSON.stringify(spec.memo) : null;
+    const memoJson = resolveOutputMemoJson(spec.memo, parsed.destination_tag);
     // `resourceViewKey` is passed through verbatim; a non-null value makes
     // `generateStealthOutputsStatement` emit the ElGamal viewable-balance proof.
     const resourceViewKey = spec.resourceViewKey ?? null;
@@ -286,4 +287,108 @@ function isDefaultPayTo(payTo: object): boolean {
   }
   const inner = (payTo as Record<string, unknown>).StealthPublicKey;
   return typeof inner === "object" && inner !== null && Object.keys(inner).length === 0;
+}
+
+/** `Memo::MAX_BYTES_LENGTH` in `tari_ootle_wallet_crypto::memo::Memo` (255 - 2 header bytes). */
+const MAX_MEMO_BYTES_LENGTH = 253;
+/** Maximum `DestinationTag` length in `tari_ootle_address`. */
+const MAX_DESTINATION_TAG_LENGTH = 64;
+/** Remaining memo payload budget once the 1-byte destination-tag length prefix is reserved. */
+const MAX_TAGGED_PAYLOAD_BYTES = MAX_MEMO_BYTES_LENGTH - 1;
+
+function encodeDestinationTagAndBytes(destinationTag: Uint8Array, msgBytes: Uint8Array): string {
+  if (destinationTag.length + msgBytes.length > MAX_TAGGED_PAYLOAD_BYTES) {
+    throw new InvalidArgumentError(
+      `Output memo (${msgBytes.length} bytes) plus destination tag (${destinationTag.length} bytes) exceeds ` +
+        `the ${MAX_TAGGED_PAYLOAD_BYTES}-byte encrypted memo limit`,
+    );
+  }
+  const combined = new Uint8Array(1 + destinationTag.length + msgBytes.length);
+  combined[0] = destinationTag.length;
+  combined.set(destinationTag, 1);
+  combined.set(msgBytes, 1 + destinationTag.length);
+  return JSON.stringify({ DestinationTagAndBytes: toHexStr(combined) });
+}
+
+/**
+ * Serialise an output's optional `Memo`, preserving any Bech32m-embedded `destination_tag` on
+ * `spec.destination` as `Memo::DestinationTagAndBytes` (`[tag_len, ...tag, ...memo_bytes]`),
+ * matching `tari_walletd` (`accounts.rs`) and `tari_ootle_wallet_crypto::memo::Memo`.
+ */
+function resolveOutputMemoJson(memo: object | undefined, destinationTag: Uint8Array | undefined): string | null {
+  if (destinationTag === undefined || destinationTag.length === 0) {
+    return memo !== undefined ? JSON.stringify(memo) : null;
+  }
+  if (destinationTag.length > MAX_DESTINATION_TAG_LENGTH) {
+    throw new InvalidArgumentError(
+      `destination address tag (${destinationTag.length} bytes) exceeds maximum ${MAX_DESTINATION_TAG_LENGTH} bytes`,
+    );
+  }
+  if (memo === undefined) {
+    return encodeDestinationTagAndBytes(destinationTag, new Uint8Array(0));
+  }
+
+  const keys = Object.keys(memo);
+  if (keys.length !== 1) {
+    throw new InvalidArgumentError(
+      "Output.memo must be a single-variant Memo object ({ Message }, { Bytes }, or { DestinationTagAndBytes }) " +
+        "when sending to a destination-tagged Ootle address",
+    );
+  }
+
+  const variant = keys[0];
+  const rawValue = (memo as Record<string, unknown>)[variant];
+
+  if (variant === "Message") {
+    if (typeof rawValue !== "string") {
+      throw new InvalidArgumentError("Output.memo.Message must be a string");
+    }
+    return encodeDestinationTagAndBytes(destinationTag, new TextEncoder().encode(rawValue));
+  }
+
+  if (variant === "Bytes") {
+    if (typeof rawValue !== "string") {
+      throw new InvalidArgumentError("Output.memo.Bytes must be a hex string");
+    }
+    let msgBytes: Uint8Array;
+    try {
+      msgBytes = fromHexStr(rawValue);
+    } catch (cause) {
+      throw new InvalidArgumentError(
+        `Output.memo.Bytes must be a valid hex string: ${cause instanceof Error ? cause.message : String(cause)}`,
+        { cause },
+      );
+    }
+    return encodeDestinationTagAndBytes(destinationTag, msgBytes);
+  }
+
+  if (variant === "DestinationTagAndBytes") {
+    if (typeof rawValue !== "string") {
+      throw new InvalidArgumentError("Output.memo.DestinationTagAndBytes must be a hex string");
+    }
+    let body: Uint8Array;
+    try {
+      body = fromHexStr(rawValue);
+    } catch (cause) {
+      throw new InvalidArgumentError(
+        `Output.memo.DestinationTagAndBytes must be a valid hex string: ${cause instanceof Error ? cause.message : String(cause)}`,
+        { cause },
+      );
+    }
+    if (body.length < 1 || body.length > MAX_MEMO_BYTES_LENGTH || body[0] > body.length - 1) {
+      throw new InvalidArgumentError("Output.memo.DestinationTagAndBytes has an invalid length-prefixed encoding");
+    }
+    const embeddedTag = body.subarray(1, 1 + body[0]);
+    if (!sameOptionalBytes(embeddedTag, destinationTag)) {
+      throw new InvalidArgumentError(
+        "Output.memo.DestinationTagAndBytes tag does not match the destination address's embedded destination tag",
+      );
+    }
+    return JSON.stringify({ DestinationTagAndBytes: toHexStr(body) });
+  }
+
+  throw new InvalidArgumentError(
+    `Cannot combine a destination-tagged Ootle address with a "${variant}" memo; ` +
+      `use { Message }, { Bytes }, { DestinationTagAndBytes }, or omit memo`,
+  );
 }

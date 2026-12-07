@@ -8,7 +8,7 @@
 import { describe, expect, it } from "vitest";
 import { generateOotleSecretKey, ootlePublicKeyFromSecretKey, generateOotleAddress } from "@tari-project/ootle-wasm";
 import { InvalidArgumentError } from "../errors";
-import { fromHexStr } from "../helpers/hex";
+import { fromHexStr, toHexStr } from "../helpers/hex";
 import { Network } from "../network";
 import { WasmStealthCrypto } from "./wasm-crypto";
 import { signBalanceProof, statementJsonFor } from "./balance-proof";
@@ -265,5 +265,193 @@ describe("WasmStealthCrypto viewable-balance transfers & input guards", () => {
     await expect(crypto.generateOutputsStatement([makeOutput(address)], { amount: -5n, receiver })).rejects.toThrow(
       InvalidArgumentError,
     );
+  });
+});
+
+describe("WasmStealthCrypto destination-tagged Ootle addresses", () => {
+  function makeTaggedRecipient(tagBytes: Uint8Array): {
+    viewSecret: Uint8Array;
+    ownerSecret: Uint8Array;
+    taggedAddress: string;
+  } {
+    const secrets = generateOotleSecretKey();
+    const pub = ootlePublicKeyFromSecretKey(secrets.owner_key, secrets.view_key);
+    const taggedAddress = generateOotleAddress(pub.owner_key, pub.view_key, Network.LocalNet, tagBytes);
+    return { viewSecret: secrets.view_key, ownerSecret: secrets.owner_key, taggedAddress };
+  }
+
+  async function decryptFirstOutputMemo(
+    crypto: WasmStealthCrypto,
+    statement: StealthOutputsStatement,
+    viewSecret: Uint8Array,
+  ): Promise<string | undefined> {
+    const parsed = statement.parsed() as {
+      outputs: { output: { commitment: string; sender_public_nonce: string; encrypted_data: string } }[];
+    };
+    const out = parsed.outputs[0].output;
+    const aeadKey = await crypto.deriveAeadKey(viewSecret, fromHexStr(out.sender_public_nonce));
+    const decrypted = await crypto.unblindOutput(
+      fromHexStr(out.commitment),
+      fromHexStr(out.encrypted_data),
+      aeadKey,
+      false,
+    );
+    return decrypted.memo;
+  }
+
+  it("embeds the destination address's destination_tag as Memo::DestinationTagAndBytes when memo is omitted", async () => {
+    const crypto = new WasmStealthCrypto(Network.LocalNet);
+    const tag = new TextEncoder().encode("bridge-ref-001");
+    const recipient = makeTaggedRecipient(tag);
+    const amount = 5_000n;
+
+    const { statement: outputsStatement, outputMask } = await crypto.generateOutputsStatement(
+      [createOutput({ destination: recipient.taggedAddress, amount, resourceAddress: RESOURCE_ADDRESS })],
+      null,
+    );
+    const inputsStatement = await crypto.buildInputsStatement([], amount);
+    const proof = await signBalanceProof(crypto, Mask.zero(), outputMask, inputsStatement, outputsStatement);
+    await expect(
+      crypto.validateTransfer(new StealthTransferStatement(inputsStatement, outputsStatement, proof)),
+    ).resolves.toBeUndefined();
+
+    const memoJson = await decryptFirstOutputMemo(crypto, outputsStatement, recipient.viewSecret);
+    expect(memoJson).toBeDefined();
+    const parsedMemo = JSON.parse(memoJson as string) as { DestinationTagAndBytes: string };
+    const expectedPayload = new Uint8Array([tag.length, ...tag]);
+    expect(parsedMemo).toEqual({ DestinationTagAndBytes: toHexStr(expectedPayload) });
+  });
+
+  it("combines destination_tag with Message or Bytes memos and preserves matching explicit DestinationTagAndBytes", async () => {
+    const crypto = new WasmStealthCrypto(Network.LocalNet);
+    const tag = new TextEncoder().encode("acct-42");
+    const recipient = makeTaggedRecipient(tag);
+
+    // 1. Combined with { Message }
+    const msg = "invoice #99";
+    const msgBytes = new TextEncoder().encode(msg);
+    const { statement: msgStmt } = await crypto.generateOutputsStatement(
+      [
+        createOutput({
+          destination: recipient.taggedAddress,
+          amount: 1_000n,
+          resourceAddress: RESOURCE_ADDRESS,
+          memo: { Message: msg },
+        }),
+      ],
+      null,
+    );
+    const decryptedMsgMemo = JSON.parse(
+      (await decryptFirstOutputMemo(crypto, msgStmt, recipient.viewSecret)) as string,
+    ) as { DestinationTagAndBytes: string };
+    expect(decryptedMsgMemo).toEqual({
+      DestinationTagAndBytes: toHexStr(new Uint8Array([tag.length, ...tag, ...msgBytes])),
+    });
+
+    // 2. Combined with { Bytes }
+    const rawExtra = Uint8Array.from([0xde, 0xad, 0xbe, 0xef]);
+    const { statement: bytesStmt } = await crypto.generateOutputsStatement(
+      [
+        createOutput({
+          destination: recipient.taggedAddress,
+          amount: 1_000n,
+          resourceAddress: RESOURCE_ADDRESS,
+          memo: { Bytes: toHexStr(rawExtra) },
+        }),
+      ],
+      null,
+    );
+    const decryptedBytesMemo = JSON.parse(
+      (await decryptFirstOutputMemo(crypto, bytesStmt, recipient.viewSecret)) as string,
+    ) as { DestinationTagAndBytes: string };
+    expect(decryptedBytesMemo).toEqual({
+      DestinationTagAndBytes: toHexStr(new Uint8Array([tag.length, ...tag, ...rawExtra])),
+    });
+
+    // 3. Matching explicit { DestinationTagAndBytes } passes through without double-prefixing
+    const explicitBody = new Uint8Array([tag.length, ...tag, 0xca, 0xfe]);
+    const { statement: explicitStmt } = await crypto.generateOutputsStatement(
+      [
+        createOutput({
+          destination: recipient.taggedAddress,
+          amount: 1_000n,
+          resourceAddress: RESOURCE_ADDRESS,
+          memo: { DestinationTagAndBytes: toHexStr(explicitBody) },
+        }),
+      ],
+      null,
+    );
+    const decryptedExplicitMemo = JSON.parse(
+      (await decryptFirstOutputMemo(crypto, explicitStmt, recipient.viewSecret)) as string,
+    ) as { DestinationTagAndBytes: string };
+    expect(decryptedExplicitMemo).toEqual({ DestinationTagAndBytes: toHexStr(explicitBody) });
+  });
+
+  it("rejects incompatible memo variants, mismatched explicit tags, and oversized combined payloads", async () => {
+    const crypto = new WasmStealthCrypto(Network.LocalNet);
+    const tag = new TextEncoder().encode("tag-64-check");
+    const recipient = makeTaggedRecipient(tag);
+
+    // Incompatible U256 memo would drop destination_tag
+    await expect(
+      crypto.generateOutputsStatement(
+        [
+          createOutput({
+            destination: recipient.taggedAddress,
+            amount: 1_000n,
+            resourceAddress: RESOURCE_ADDRESS,
+            memo: { U256: "11".repeat(32) },
+          }),
+        ],
+        null,
+      ),
+    ).rejects.toThrow(InvalidArgumentError);
+
+    // Explicit DestinationTagAndBytes carrying a different tag than the destination address
+    const otherTag = new TextEncoder().encode("wrong-tag");
+    const wrongExplicit = new Uint8Array([otherTag.length, ...otherTag]);
+    await expect(
+      crypto.generateOutputsStatement(
+        [
+          createOutput({
+            destination: recipient.taggedAddress,
+            amount: 1_000n,
+            resourceAddress: RESOURCE_ADDRESS,
+            memo: { DestinationTagAndBytes: toHexStr(wrongExplicit) },
+          }),
+        ],
+        null,
+      ),
+    ).rejects.toThrow(/does not match/);
+
+    // Combined tag + message exceeding 252 bytes (253 max body - 1 length-prefix byte)
+    const maxFittingMsg = "x".repeat(252 - tag.length);
+    await expect(
+      crypto.generateOutputsStatement(
+        [
+          createOutput({
+            destination: recipient.taggedAddress,
+            amount: 1_000n,
+            resourceAddress: RESOURCE_ADDRESS,
+            memo: { Message: maxFittingMsg },
+          }),
+        ],
+        null,
+      ),
+    ).resolves.toBeDefined();
+
+    await expect(
+      crypto.generateOutputsStatement(
+        [
+          createOutput({
+            destination: recipient.taggedAddress,
+            amount: 1_000n,
+            resourceAddress: RESOURCE_ADDRESS,
+            memo: { Message: maxFittingMsg + "y" },
+          }),
+        ],
+        null,
+      ),
+    ).rejects.toThrow(/exceeds the 252-byte encrypted memo limit/);
   });
 });
