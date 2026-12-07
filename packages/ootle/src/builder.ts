@@ -70,18 +70,101 @@ export async function resolveMaxEpoch(
 }
 
 const U64_MAX = (1n << 64n) - 1n;
+/** `Blobs::MAX_BLOBS` in `tari_ootle_transaction` (`BlobIndex` is `u8`, indices `0..=255`). */
+const MAX_TRANSACTION_BLOBS = 256;
+const MAX_BLOB_INDEX = MAX_TRANSACTION_BLOBS - 1;
 
-/** Shifts `PublishTemplate.binary` — the only instruction that indexes into `blobs` — by `offset`. */
-function shiftPublishTemplateBlobIndex(instr: Instruction, offset: number): Instruction {
-  if (typeof instr === "object" && instr !== null && "PublishTemplate" in instr) {
-    return {
-      PublishTemplate: {
-        ...instr.PublishTemplate,
-        binary: instr.PublishTemplate.binary + offset,
-      },
-    };
+function shiftBlobIndex(index: number, offset: number): number {
+  const shifted = index + offset;
+  if (!Number.isInteger(shifted) || shifted < 0 || shifted > MAX_BLOB_INDEX) {
+    throw new InvalidArgumentError(`Blob index ${shifted} is outside the u8 BlobIndex range [0, ${MAX_BLOB_INDEX}]`);
   }
-  return instr;
+  return shifted;
+}
+
+function remapArgBlobId(arg: InstructionArg, offset: number): InstructionArg {
+  if (typeof arg === "object" && arg !== null && "Blob" in arg) {
+    return { Blob: shiftBlobIndex(arg.Blob, offset) };
+  }
+  return arg;
+}
+
+function assertMergedBlobLimit(blobs: string[], priorLength: number): void {
+  if (blobs.length > MAX_TRANSACTION_BLOBS) {
+    blobs.length = priorLength;
+    throw new InvalidArgumentError(
+      `withFeeInstructionsBuilder: merged blob count exceeds the maximum ${MAX_TRANSACTION_BLOBS} blobs (u8 BlobIndex limit)`,
+    );
+  }
+}
+
+/**
+ * Shifts every `BlobIndex` in `instr` (`PublishTemplate.binary`, `CallFunction.args`,
+ * `CallMethod.args`, and `UpdateComponentTemplate.migrate.args`) by `priorBlobsLength` when
+ * `innerBlobsCount > 0`, mirroring `Instruction::remap_blob_ids` in `tari_ootle_transaction`.
+ */
+function remapInstructionBlobIds(
+  instr: Instruction,
+  innerBlobsCount: number,
+  priorBlobsLength: number,
+  mergedBlobs: string[],
+): Instruction {
+  assertMergedBlobLimit(mergedBlobs, priorBlobsLength);
+  const offset = innerBlobsCount > 0 ? priorBlobsLength : 0;
+  if (offset === 0 || typeof instr !== "object" || instr === null) {
+    return instr;
+  }
+  try {
+    if ("PublishTemplate" in instr) {
+      return {
+        PublishTemplate: {
+          ...instr.PublishTemplate,
+          binary: shiftBlobIndex(instr.PublishTemplate.binary, offset),
+        },
+      };
+    }
+    if ("CallFunction" in instr) {
+      if (!instr.CallFunction.args.some((a) => "Blob" in a)) {
+        return instr;
+      }
+      return {
+        CallFunction: {
+          ...instr.CallFunction,
+          args: instr.CallFunction.args.map((a) => remapArgBlobId(a, offset)),
+        },
+      };
+    }
+    if ("CallMethod" in instr) {
+      if (!instr.CallMethod.args.some((a) => "Blob" in a)) {
+        return instr;
+      }
+      return {
+        CallMethod: {
+          ...instr.CallMethod,
+          args: instr.CallMethod.args.map((a) => remapArgBlobId(a, offset)),
+        },
+      };
+    }
+    if ("UpdateComponentTemplate" in instr) {
+      const migrate = instr.UpdateComponentTemplate.migrate;
+      if (migrate === null || !migrate.args.some((a) => "Blob" in a)) {
+        return instr;
+      }
+      return {
+        UpdateComponentTemplate: {
+          ...instr.UpdateComponentTemplate,
+          migrate: {
+            ...migrate,
+            args: migrate.args.map((a) => remapArgBlobId(a, offset)),
+          },
+        },
+      };
+    }
+    return instr;
+  } catch (err) {
+    mergedBlobs.length = priorBlobsLength;
+    throw err;
+  }
 }
 
 /** @throws {InvalidArgumentError} if `epoch` is not a non-negative integer. */
@@ -469,6 +552,11 @@ export class TransactionBuilder {
    */
   public publishTemplate(binaryBase64: string, metadataHash: string | null = null): this {
     const binary = this.unsignedTransaction.blobs.length;
+    if (binary >= MAX_TRANSACTION_BLOBS) {
+      throw new InvalidArgumentError(
+        `publishTemplate: transaction already holds the maximum ${MAX_TRANSACTION_BLOBS} blobs (u8 BlobIndex limit)`,
+      );
+    }
     this.unsignedTransaction.blobs.push(binaryBase64);
     return this.addInstruction({
       PublishTemplate: { binary, metadata_hash: metadataHash },
@@ -554,8 +642,14 @@ export class TransactionBuilder {
     const blobOffset = this.unsignedTransaction.blobs.length;
     this.unsignedTransaction.blobs.push(...inner.unsignedTransaction.blobs);
     this.unsignedTransaction.fee_instructions = inner.unsignedTransaction.instructions.map((instr) =>
-      shiftPublishTemplateBlobIndex(instr, blobOffset),
+      remapInstructionBlobIds(
+        instr,
+        inner.unsignedTransaction.blobs.length,
+        blobOffset,
+        this.unsignedTransaction.blobs,
+      ),
     );
+    assertMergedBlobLimit(this.unsignedTransaction.blobs, blobOffset);
     this.unsignedTransaction.inputs = nextInputs;
     // Adopt the nested builder's slot accounting so later `addFeeInstruction` calls on the
     // outer builder cannot re-issue a slot the nested one already claimed.
