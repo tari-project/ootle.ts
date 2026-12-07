@@ -424,7 +424,7 @@ import type { WantInput } from "@tari-project/ootle-indexer";
 
 const wants: WantInput[] = [
   { type: "SpecificSubstate", substateId: "component_0x…" },
-  { type: "VaultForResource", resourceAddress: "resource_0x…" },
+  { type: "VaultForResource", componentAddress: "component_0x…", resourceAddress: "resource_0x…" },
 ];
 
 const inputs = await resolveWantInputs(provider.getClient(), wants);
