@@ -687,4 +687,48 @@ describe("AuthorizedTransfer authorizer set", () => {
     await tx.createAuthorizations();
     expect(() => tx.addAuthorizer(generateKeypair().public_key)).toThrow(WalletError);
   });
+
+  it("deduplicates one-time signatures when multiple inputs share a one-time spend key or match the account key", async () => {
+    const crypto = new FakeStealthCrypto();
+    const signer = TestSigner.generate(VIEW_SECRET);
+    const accountKeyHex = toHexStr(await signer.getPublicKey());
+    // Two inputs sharing the same one-time public key (NONCE_A).
+    const utxoA = await ownedUtxo(crypto, NONCE_A, 600n, MASK_A);
+    const utxoB = await ownedUtxo(crypto, NONCE_A, 400n, MASK_B);
+    const provider = stubProvider({
+      getStealthUtxo: vi.fn(async (_res: string, commitment: Uint8Array) =>
+        toHexStr(commitment) === toHexStr(COMMITMENT_A) ? utxoA : utxoB,
+      ),
+    });
+    const spec = await buildTwoInputSpec(crypto, provider);
+    const wallet = walletWith({ addr: ACCOUNT, signer });
+    const tx = await WalletStealthAuthorizer.fromSpec(wallet, spec, { crypto, viewSecret: VIEW_SECRET }).prepare(
+      provider,
+    );
+
+    const auths = await tx.createAuthorizations();
+    expect(auths).toHaveLength(1);
+    expect(auths[0].signatures).toHaveLength(1);
+    const keys = (await tx.getAuthorizerPublicKeys()).map(toHexStr);
+    expect(keys).toEqual([accountKeyHex, NONCE_A].sort());
+
+    // Input whose one-time spend key coincides with the wallet account key is already signed by the wallet.
+    const utxoMatchesAccount = await ownedUtxo(crypto, accountKeyHex, 600n, MASK_A);
+    const utxoDistinct = await ownedUtxo(crypto, NONCE_B, 400n, MASK_B);
+    const provider2 = stubProvider({
+      getStealthUtxo: vi.fn(async (_res: string, commitment: Uint8Array) =>
+        toHexStr(commitment) === toHexStr(COMMITMENT_A) ? utxoMatchesAccount : utxoDistinct,
+      ),
+    });
+    const spec2 = await buildTwoInputSpec(crypto, provider2);
+    const tx2 = await WalletStealthAuthorizer.fromSpec(wallet, spec2, { crypto, viewSecret: VIEW_SECRET }).prepare(
+      provider2,
+    );
+
+    const auths2 = await tx2.createAuthorizations();
+    expect(auths2).toHaveLength(1);
+    expect(auths2[0].signatures).toHaveLength(1);
+    const keys2 = (await tx2.getAuthorizerPublicKeys()).map(toHexStr);
+    expect(keys2).toEqual([accountKeyHex, NONCE_B].sort());
+  });
 });

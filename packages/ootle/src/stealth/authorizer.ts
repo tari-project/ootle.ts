@@ -472,9 +472,16 @@ export class AuthorizedTransfer {
     const unsignedJson = serializeUnsignedTx(this.spec.unsignedTx);
     const sealPublicKey = this.sealKeypair.public_key;
     const authorizers = await this.getAuthorizerPublicKeys();
+    const accountKeys = this.mustSignWithAccountKey ? await this.wallet.getAuthorizerPublicKeys() : [];
+    const seenAuthorizerKeys = new Set<string>(accountKeys.map((key) => toHexStr(key)));
 
     const authorizations: TransactionAuthorization[] = [];
     for (const resolved of this.resolvedInputs) {
+      const keyHex = toHexStr(resolved.oneTimePublicKey);
+      if (seenAuthorizerKeys.has(keyHex)) {
+        continue;
+      }
+      seenAuthorizerKeys.add(keyHex);
       const signer = this.wallet.getKeyProvider(resolved.ownerAddr);
       if (signer === undefined) {
         throw new KeyProviderNotFoundError(
