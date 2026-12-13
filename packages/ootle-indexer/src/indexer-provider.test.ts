@@ -198,4 +198,21 @@ describe("IndexerProvider.fetchSubstates", () => {
       block_5: "proof_5",
     });
   });
+
+  it("strips the template_ prefix before calling templatesGet in getTemplateDefinition", async () => {
+    const bareHex = "ab".repeat(32);
+    const mockDef = { template_definition: { V1: { template_name: "Demo", functions: [] } } };
+    const templatesGet = vi.fn().mockResolvedValue(mockDef);
+    const client = {
+      identityGet: vi.fn().mockResolvedValue({}),
+      templatesGet,
+    };
+    vi.spyOn(IndexerClient, "usingFetchTransport").mockReturnValue(client as unknown as IndexerClient);
+    const provider = await IndexerProvider.connect({ url: "http://localhost:18300", network: Network.LocalNet });
+
+    await expect(provider.getTemplateDefinition(`template_${bareHex}`)).resolves.toEqual(mockDef);
+    await expect(provider.getTemplateDefinition(bareHex)).resolves.toEqual(mockDef);
+    expect(templatesGet).toHaveBeenNthCalledWith(1, bareHex);
+    expect(templatesGet).toHaveBeenNthCalledWith(2, bareHex);
+  });
 });
