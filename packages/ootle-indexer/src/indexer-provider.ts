@@ -161,9 +161,14 @@ export class IndexerProvider implements Provider {
   }
 
   public async getTemplateDefinition(templateAddress: string): Promise<GetTemplateDefinitionResponse> {
+    // The indexer REST route `/templates/{template_address}` parses `Hash32` (bare 64-char hex),
+    // whereas `SubstateId::Template` displays with a `template_` prefix — accept both forms.
+    const bareAddress = templateAddress.startsWith("template_")
+      ? templateAddress.slice("template_".length)
+      : templateAddress;
     // The external IndexerClient.templatesGet() is typed as returning TemplatesGetResponse
     // (wallet type), but the indexer REST endpoint actually returns GetTemplateDefinitionResponse.
-    return this.client.templatesGet(templateAddress) as unknown as Promise<GetTemplateDefinitionResponse>;
+    return this.client.templatesGet(bareAddress) as unknown as Promise<GetTemplateDefinitionResponse>;
   }
 
   public async submitTransaction(envelope: TransactionEnvelope): Promise<IndexerSubmitTransactionResponse> {
