@@ -16,7 +16,14 @@ import { InvalidArgumentError } from "../errors";
 import type { CborEncodable } from "./cbor-builder";
 import { accessRuleLiteral, publicKeyRequirement } from "./cbor-literal";
 
-const templateHash = (address: PublishedTemplateAddress | string): string => address.replace(/^template_/, "");
+const templateHash = (address: PublishedTemplateAddress | string): string => {
+  if (typeof address !== "string") {
+    throw new InvalidArgumentError(
+      `AccessRuleBuilder: template address must be a string, got ${JSON.stringify(address)}`,
+    );
+  }
+  return address.replace(/^template_/, "");
+};
 
 /** The conditions an access rule can require. Combine them with {@link AccessRuleBuilder}. */
 export const requirement = {
@@ -105,6 +112,8 @@ export class AccessRuleBuilder implements CborEncodable {
   /** This rule or `other`. `allowAll` wins and `denyAll` yields to the other side, as in Rust. */
   public or(other: AccessRuleBuilder | RuleRequirement): AccessRuleBuilder {
     const [a, b] = [this.rule, AccessRuleBuilder.lift(other).rule];
+    accessRuleLiteral(a);
+    accessRuleLiteral(b);
     if (a === "AllowAll" || b === "AllowAll") return AccessRuleBuilder.allowAll();
     if (a === "DenyAll") return new AccessRuleBuilder(b);
     if (b === "DenyAll") return new AccessRuleBuilder(a);
@@ -114,6 +123,8 @@ export class AccessRuleBuilder implements CborEncodable {
   /** This rule and `other`. `denyAll` wins and `allowAll` yields to the other side, as in Rust. */
   public and(other: AccessRuleBuilder | RuleRequirement): AccessRuleBuilder {
     const [a, b] = [this.rule, AccessRuleBuilder.lift(other).rule];
+    accessRuleLiteral(a);
+    accessRuleLiteral(b);
     if (a === "DenyAll" || b === "DenyAll") return AccessRuleBuilder.denyAll();
     if (a === "AllowAll") return new AccessRuleBuilder(b);
     if (b === "AllowAll") return new AccessRuleBuilder(a);

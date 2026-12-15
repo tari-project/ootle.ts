@@ -126,4 +126,16 @@ describe("AccessRuleBuilder", () => {
       /cannot be nested/,
     );
   });
+
+  it("validates both operands in or() and and() instead of short-circuiting invalid rules", () => {
+    const badRule = AccessRuleBuilder.from({ Bogus: 1 } as unknown as AccessRule);
+    const badReq = requirement.resource("resource_short");
+    const valid = AccessRuleBuilder.publicKey(key("aa"));
+    expect(() => AccessRuleBuilder.allowAll().or(badRule)).toThrow(InvalidArgumentError);
+    expect(() => AccessRuleBuilder.allowAll().or(badReq)).toThrow(InvalidArgumentError);
+    expect(() => AccessRuleBuilder.denyAll().and(badRule)).toThrow(InvalidArgumentError);
+    expect(() => badRule.or(valid)).toThrow(InvalidArgumentError);
+    expect(() => badRule.and(valid)).toThrow(InvalidArgumentError);
+    expect(() => requirement.scopedToTemplate(null as unknown as string)).toThrow(InvalidArgumentError);
+  });
 });

@@ -13,9 +13,8 @@
 
 import type { InstructionArg } from "@tari-project/ootle-ts-bindings";
 import { InvalidArgumentError } from "../errors";
-import { fromHexStr } from "./hex";
+import { fromHexStr, toHexStr } from "./hex";
 import {
-  amountLiteral,
   boolLiteral,
   bytesLiteral,
   compareBytes,
@@ -23,6 +22,7 @@ import {
   listLiteral,
   mapLiteral,
   noneLiteral,
+  signedBigintLiteral,
   stringLiteral,
 } from "./cbor-literal";
 
@@ -71,9 +71,7 @@ export function cborLiteral(value: CborValue): InstructionArg {
     case "boolean":
       return boolLiteral(value);
     case "bigint":
-      // `amountLiteral` writes a plain integer up to `u64::MAX` and a bignum above it, as
-      // `minicbor` does for `u128`.
-      return value >= 0n ? amountLiteral(value) : intLiteral(value);
+      return signedBigintLiteral(value);
     case "number":
       if (!Number.isSafeInteger(value)) {
         throw new InvalidArgumentError(`cborLiteral: ${value} is not a safe integer; pass a bigint for large values`);
@@ -90,7 +88,10 @@ export function cborLiteral(value: CborValue): InstructionArg {
         return value.toLiteral();
       }
       if ("Literal" in value) {
-        return value;
+        if (typeof value.Literal !== "string" || value.Literal.length === 0) {
+          throw new InvalidArgumentError(`cborLiteral: Literal must be a non-empty hex string`);
+        }
+        return { Literal: toHexStr(fromHexStr(value.Literal)) };
       }
   }
   throw new InvalidArgumentError(`cborLiteral: cannot encode ${JSON.stringify(value)}`);
@@ -176,23 +177,70 @@ export class CborArrayBuilder implements CborEncodable {
   }
 }
 
+const CBOR_NULL_BYTE = 0xf6;
+const MAX_VARIANT_INDEX = 0xffff_ffff;
+
 /** A map key with what it is sorted by. */
 type MapKey =
   | { kind: "text"; bytes: Uint8Array }
   | { kind: "integer"; value: bigint }
   | { kind: "encoded"; bytes: Uint8Array };
 
-function mapKey(key: CborValue, encoded: InstructionArg): MapKey {
-  if (typeof key === "string") {
-    return { kind: "text", bytes: new TextEncoder().encode(key) };
+function readCborHead(bytes: Uint8Array, offset: number): { major: number; arg: bigint; next: number } | null {
+  if (offset >= bytes.length) return null;
+  const initial = bytes[offset];
+  const major = (initial >> 5) & 0x07;
+  const info = initial & 0x1f;
+  if (info < 24) return { major, arg: BigInt(info), next: offset + 1 };
+  const width = info === 24 ? 1 : info === 25 ? 2 : info === 26 ? 4 : info === 27 ? 8 : 0;
+  if (width === 0 || offset + 1 + width > bytes.length) return null;
+  let arg = 0n;
+  for (let i = 0; i < width; i++) {
+    arg = (arg << 8n) | BigInt(bytes[offset + 1 + i]);
   }
-  if (typeof key === "bigint" || typeof key === "number") {
-    return { kind: "integer", value: BigInt(key) };
-  }
+  return { major, arg, next: offset + 1 + width };
+}
+
+function mapKey(_key: CborValue, encoded: InstructionArg): MapKey {
   if (!("Literal" in encoded)) {
     throw new InvalidArgumentError(`CborMapBuilder: a key cannot be a workspace or blob reference`);
   }
-  return { kind: "encoded", bytes: fromHexStr(encoded.Literal) };
+  const bytes = fromHexStr(encoded.Literal);
+  if (bytes.length === 1 && bytes[0] === CBOR_NULL_BYTE) {
+    throw new InvalidArgumentError(`CborMapBuilder: a key cannot be null or undefined`);
+  }
+  const head = readCborHead(bytes, 0);
+  if (head !== null) {
+    if (
+      head.major === 3 &&
+      head.arg <= BigInt(bytes.length - head.next) &&
+      head.next + Number(head.arg) === bytes.length
+    ) {
+      return { kind: "text", bytes: bytes.subarray(head.next) };
+    }
+    if (head.major === 0 && head.next === bytes.length) {
+      return { kind: "integer", value: head.arg };
+    }
+    if (head.major === 1 && head.next === bytes.length) {
+      return { kind: "integer", value: -1n - head.arg };
+    }
+    if (head.major === 6 && (head.arg === 2n || head.arg === 3n)) {
+      const inner = readCborHead(bytes, head.next);
+      if (
+        inner !== null &&
+        inner.major === 2 &&
+        inner.arg <= BigInt(bytes.length - inner.next) &&
+        inner.next + Number(inner.arg) === bytes.length
+      ) {
+        let magnitude = 0n;
+        for (let i = inner.next; i < bytes.length; i++) {
+          magnitude = (magnitude << 8n) | BigInt(bytes[i]);
+        }
+        return { kind: "integer", value: head.arg === 2n ? magnitude : -1n - magnitude };
+      }
+    }
+  }
+  return { kind: "encoded", bytes };
 }
 
 // Called only on keys of one kind.
@@ -257,8 +305,10 @@ export class CborVariantBuilder implements CborEncodable {
   private readonly fields = new IndexedFields();
 
   public constructor(private readonly index: number) {
-    if (!Number.isInteger(index) || index < 0) {
-      throw new InvalidArgumentError(`CborVariantBuilder: variant index must be a non-negative integer, got ${index}`);
+    if (!Number.isInteger(index) || index < 0 || index > MAX_VARIANT_INDEX) {
+      throw new InvalidArgumentError(
+        `CborVariantBuilder: variant index must be an integer from 0 to ${MAX_VARIANT_INDEX}, got ${index}`,
+      );
     }
   }
 
