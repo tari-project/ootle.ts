@@ -8,7 +8,7 @@ import { describe, expect, it } from "vitest";
 import { InvalidArgumentError } from "../errors";
 import { AccessRuleBuilder } from "./access-rule-builder";
 import { CborBuilder, cborLiteral } from "./cbor-builder";
-import { resourceAddressLiteral } from "./cbor-literal";
+import { amountLiteral, intLiteral, noneLiteral, resourceAddressLiteral, stringLiteral } from "./cbor-literal";
 
 describe("CborBuilder.struct", () => {
   // struct Cfg { #[n(0)] max: Option<u64> }
@@ -85,6 +85,7 @@ describe("CborBuilder.variant", () => {
   it("rejects an invalid variant index", () => {
     expect(() => CborBuilder.variant(-1)).toThrow(InvalidArgumentError);
     expect(() => CborBuilder.variant(0.5)).toThrow(InvalidArgumentError);
+    expect(() => CborBuilder.variant(2 ** 32)).toThrow(InvalidArgumentError);
   });
 });
 
@@ -105,12 +106,25 @@ describe("cborLiteral", () => {
     expect(cborLiteral(undefined)).toEqual({ Literal: "f6" });
   });
 
-  it("writes integers from numbers and bigints", () => {
+  it("writes integers from numbers and bigints, including negative i128 bignums", () => {
     expect(cborLiteral(-5)).toEqual({ Literal: "24" }); // -5i64
     expect(cborLiteral(-5n)).toEqual({ Literal: "24" });
     expect(cborLiteral(42n)).toEqual({ Literal: "182a" });
+    // -2^64 fits in 64-bit CBOR nint; -2^64 - 1 uses RFC 8949 tag 3 (9-byte minimal magnitude 2^64).
+    expect(cborLiteral(-(1n << 64n))).toEqual({ Literal: "3bffffffffffffffff" });
+    expect(cborLiteral(-(1n << 64n) - 1n)).toEqual({ Literal: "c349010000000000000000" });
+    // i128::MIN = -2^127 → tag 3 + 16-byte magnitude 2^127 - 1.
+    expect(cborLiteral(-(1n << 127n))).toEqual({ Literal: "c3507f" + "ff".repeat(15) });
     // u128::MAX
     expect(cborLiteral((1n << 128n) - 1n)).toEqual({ Literal: "c250" + "ff".repeat(16) });
+  });
+
+  it("normalizes valid pre-encoded Literals and rejects malformed ones", () => {
+    expect(cborLiteral({ Literal: "F5" })).toEqual({ Literal: "f5" });
+    expect(() => cborLiteral({ Literal: "" })).toThrow(InvalidArgumentError);
+    expect(() => cborLiteral({ Literal: "123" })).toThrow(InvalidArgumentError);
+    expect(() => cborLiteral({ Literal: "zz" })).toThrow(InvalidArgumentError);
+    expect(() => cborLiteral({ Literal: 123 as unknown as string })).toThrow(InvalidArgumentError);
   });
 
   it("writes text, booleans and bytes", () => {
@@ -122,6 +136,7 @@ describe("cborLiteral", () => {
   it("rejects what it cannot encode", () => {
     expect(() => cborLiteral(1.5)).toThrow(/not a safe integer/);
     expect(() => cborLiteral(2 ** 60)).toThrow(/not a safe integer/);
+    expect(() => cborLiteral(-(1n << 127n) - 1n)).toThrow(/underflows i128/);
     expect(() => cborLiteral({ Workspace: { id: 0, offset: null } })).toThrow(InvalidArgumentError);
     expect(() => cborLiteral({ name: "x" } as never)).toThrow(InvalidArgumentError);
   });
@@ -210,6 +225,36 @@ describe("CborBuilder.map", () => {
       .entry(Uint8Array.from([9]), 1)
       .finish();
     expect(a).toEqual(b);
+  });
+
+  it("classifies pre-encoded text and integer Literal keys consistently with raw values", () => {
+    // `stringLiteral("aa")` must sort before `stringLiteral("b")` by UTF-8 payload, not CBOR length header.
+    const fromLiterals = CborBuilder.map().entry(stringLiteral("b"), 2).entry(stringLiteral("aa"), 1).finish();
+    const fromStrings = CborBuilder.map().entry("b", 2).entry("aa", 1).finish();
+    expect(fromLiterals).toEqual(fromStrings);
+    expect(CborBuilder.map().entry("b", 2).entry(stringLiteral("aa"), 1).finish()).toEqual(fromStrings);
+
+    // Pre-encoded negative/positive/bignum integer literals must sort by numeric value, not CBOR major type.
+    const fromIntLiterals = CborBuilder.map()
+      .entry(amountLiteral(1n << 65n), "huge")
+      .entry(intLiteral(2n), "pos")
+      .entry(intLiteral(-3n), "neg")
+      .finish();
+    const fromBigints = CborBuilder.map()
+      .entry(1n << 65n, "huge")
+      .entry(2, "pos")
+      .entry(-3n, "neg")
+      .finish();
+    expect(fromIntLiterals).toEqual(fromBigints);
+
+    // Duplicate detection works across raw and pre-encoded forms, and mixed literal kinds are rejected.
+    expect(() => CborBuilder.map().entry("a", 1).entry(stringLiteral("a"), 2).finish()).toThrow(/more than once/);
+    expect(() => CborBuilder.map().entry(5, 1).entry(intLiteral(5n), 2).finish()).toThrow(/more than once/);
+    expect(() => CborBuilder.map().entry(stringLiteral("a"), 1).entry(intLiteral(1n), 2).finish()).toThrow(
+      /must all be/,
+    );
+    expect(() => CborBuilder.map().entry(null, 1).finish()).toThrow(/cannot be null/);
+    expect(() => CborBuilder.map().entry(noneLiteral(), 1).finish()).toThrow(/cannot be null/);
   });
 
   it("rejects mixed and repeated keys", () => {

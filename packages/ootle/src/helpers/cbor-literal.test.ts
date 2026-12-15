@@ -333,17 +333,21 @@ describe("nonFungibleAddressLiteral", () => {
 });
 
 describe("utxoAddressLiteral", () => {
-  it("encodes a UtxoAddress as Tag(141, [resource, bytes(32)])", () => {
+  it("encodes a UtxoAddress as Tag(141, [resource, bytes(32)]) with or without utxo_ prefix", () => {
     // tag 141 = 0xd8 0x8d, array(2) = 0x82, resource Tag(131, bytes(32)), then UtxoId bytes(32).
     const resource = "ab".repeat(32);
     const id = "cd".repeat(32);
-    expect(utxoAddressLiteral({ resource_address: "resource_" + resource, id })).toEqual({
-      Literal: "d88d82" + "d8835820" + resource + "5820" + id,
-    });
+    const expected = { Literal: "d88d82" + "d8835820" + resource + "5820" + id };
+    expect(utxoAddressLiteral({ resource_address: "resource_" + resource, id })).toEqual(expected);
+    expect(utxoAddressLiteral({ resource_address: "resource_" + resource, id: "utxo_" + id })).toEqual(expected);
   });
 
-  it("throws when the id is not 32 bytes", () => {
+  it("throws InvalidArgumentError when the UtxoAddress or id is malformed", () => {
     expect(() => utxoAddressLiteral({ resource_address: "ab".repeat(32), id: "abcd" })).toThrow(/must be 32 bytes/);
+    expect(() => utxoAddressLiteral(null as never)).toThrow(InvalidArgumentError);
+    expect(() => utxoAddressLiteral({ resource_address: "ab".repeat(32), id: null as unknown as string })).toThrow(
+      InvalidArgumentError,
+    );
   });
 });
 
@@ -379,11 +383,31 @@ describe("accessRuleLiteral", () => {
     }
   });
 
-  it("rejects a malformed level with InvalidArgumentError, not a TypeError", () => {
+  it("rejects a malformed level or multi-key variant object with InvalidArgumentError, not a TypeError", () => {
+    const resource = { Resource: "resource_" + "aa".repeat(32) };
     const rules = [
+      null,
+      [],
       { Restricted: null },
+      { Restricted: { Require: { Require: resource } }, Extra: 1 },
+      { Restricted: { AnyOf: [{ Require: { Require: resource } }], AllOf: [{ Require: { Require: resource } }] } },
       { Restricted: { Require: "x" } },
+      { Restricted: { Require: { Require: resource, AnyOf: [resource] } } },
       { Restricted: { Require: { Require: null } } },
+      {
+        Restricted: {
+          Require: { Require: { Resource: "resource_" + "aa".repeat(32), ScopedToTemplate: "12".repeat(32) } },
+        },
+      },
+      { Restricted: { Require: { Require: { NonFungibleAddress: null } } } },
+      { Restricted: { Require: { Require: { NonFungibleAddress: { resource_address: "aa".repeat(32), id: null } } } } },
+      {
+        Restricted: {
+          Require: {
+            Require: { NonFungibleAddress: { resource_address: "aa".repeat(32), id: { Uint32: 1, String: "a" } } },
+          },
+        },
+      },
       { Restricted: { Require: { AnyOf: ["x"] } } },
       { Restricted: { Require: { MOfN: null } } },
       { Restricted: { Require: { MOfN: { count: 1 } } } },

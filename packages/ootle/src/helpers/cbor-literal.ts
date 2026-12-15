@@ -30,8 +30,10 @@ import { assertByteLength } from "./bytes";
 import { fromHexStr, toHexStr } from "./hex";
 
 const U64_MASK = (1n << 64n) - 1n;
-// RFC 8949 tag 2: unsigned bignum, the form `minicbor` uses above the CBOR integer range.
+const I128_MIN = -(1n << 127n);
+// RFC 8949 tags 2 and 3: unsigned and negative bignums, the forms `minicbor` uses outside the 64-bit CBOR integer range.
 const BIGNUM_TAG_UNSIGNED = 2n;
+const BIGNUM_TAG_NEGATIVE = 3n;
 const OBJECT_KEY_LEN = 32;
 const OBJECT_KEY_HEX_LEN = OBJECT_KEY_LEN * 2;
 // A compressed Ristretto point is a bare 32-byte CBOR byte string (untagged).
@@ -113,24 +115,47 @@ export function amountLiteral(value: bigint): InstructionArg {
   if (value <= U64_MASK) {
     appendHead(out, MAJOR_UINT, value);
   } else {
-    appendBignum(out, value);
+    appendBignum(out, BIGNUM_TAG_UNSIGNED, value);
   }
   return literal(out);
 }
 
 /**
- * Append an RFC 8949 unsigned bignum: `Tag(2, bytes(<minimal big-endian>))`.
- * `minicbor` emits the shortest byte string that represents the value, so a
- * `u64::MAX + 1` is nine bytes, not a zero-padded sixteen.
+ * CBOR-encode any integer in `i128::MIN..=u128::MAX` the way `minicbor` encodes `i128`/`u128`:
+ * plain CBOR major type 0/1 inside the 64-bit CBOR integer range (`-2^64..=2^64-1`), RFC 8949
+ * tag-2 unsigned bignum above `2^64-1`, and RFC 8949 tag-3 negative bignum below `-2^64`.
+ *
+ * @throws {InvalidArgumentError} if `value < i128::MIN` or `value > u128::MAX`.
  */
-function appendBignum(out: number[], value: bigint): void {
+export function signedBigintLiteral(value: bigint): InstructionArg {
+  if (value >= 0n) {
+    return amountLiteral(value);
+  }
+  if (value < I128_MIN) {
+    throw new InvalidArgumentError(`cborLiteral: integer underflows i128: ${value}`);
+  }
+  const encoded = -1n - value;
+  if (encoded <= U64_MASK) {
+    return intLiteral(value);
+  }
+  const out: number[] = [];
+  appendBignum(out, BIGNUM_TAG_NEGATIVE, encoded);
+  return literal(out);
+}
+
+/**
+ * Append an RFC 8949 bignum: `Tag(2 | 3, bytes(<minimal big-endian>))`.
+ * `minicbor` emits the shortest byte string that represents the magnitude, so
+ * `u64::MAX + 1` (or `-2^64 - 1`) is nine bytes, not a zero-padded sixteen.
+ */
+function appendBignum(out: number[], tag: bigint, magnitude: bigint): void {
   const bytes: number[] = [];
-  let rest = value;
+  let rest = magnitude;
   while (rest > 0n) {
     bytes.unshift(Number(rest & 0xffn));
     rest >>= 8n;
   }
-  appendHead(out, MAJOR_TAG, BIGNUM_TAG_UNSIGNED);
+  appendHead(out, MAJOR_TAG, tag);
   appendHead(out, MAJOR_BYTES, BigInt(bytes.length));
   appendBytes(out, bytes);
 }
@@ -297,12 +322,14 @@ export function nonFungibleAddressLiteral(address: NonFungibleAddress): Instruct
  * @throws {InvalidArgumentError} if the resource address or id is not 32 bytes.
  */
 export function utxoAddressLiteral(address: UtxoAddress): InstructionArg {
+  if (!isObject(address)) {
+    throw new InvalidArgumentError(`utxoAddressLiteral: expected UtxoAddress object, got ${JSON.stringify(address)}`);
+  }
   const out: number[] = [];
   appendHead(out, MAJOR_TAG, BigInt(TAG_UTXO));
   appendHead(out, MAJOR_ARRAY, 2n);
   appendObjectKey(out, TAG_RESOURCE_ADDRESS, address.resource_address, "resource_");
-  const id = fromHexStr(address.id);
-  assertByteLength(id, OBJECT_KEY_LEN, "utxoAddressLiteral: id");
+  const id = objectKeyBytes(address.id, "utxo_");
   appendHead(out, MAJOR_BYTES, BigInt(OBJECT_KEY_LEN));
   appendBytes(out, id);
   return literal(out);
@@ -416,7 +443,7 @@ function appendAccessRule(out: number[], rule: AccessRule): void {
     appendVariant(out, 0, 0);
   } else if (rule === "DenyAll") {
     appendVariant(out, 1, 0);
-  } else if (isObject(rule) && "Restricted" in rule) {
+  } else if (hasSingleKey(rule) && "Restricted" in rule) {
     appendVariant(out, 2, 1);
     appendRestrictedAccessRule(out, rule.Restricted);
   } else {
@@ -425,7 +452,11 @@ function appendAccessRule(out: number[], rule: AccessRule): void {
 }
 
 function isObject(value: unknown): value is object {
-  return typeof value === "object" && value !== null;
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function hasSingleKey(value: unknown): value is object {
+  return isObject(value) && Object.keys(value).length === 1;
 }
 
 /** The engine's `InvalidAccessRule::EmptyAnyOf`/`EmptyAllOf`. */
@@ -436,7 +467,7 @@ function assertNotEmpty(items: unknown[], kind: string): void {
 }
 
 function appendRestrictedAccessRule(out: number[], rule: RestrictedAccessRule): void {
-  if (!isObject(rule)) {
+  if (!hasSingleKey(rule)) {
     throw new InvalidArgumentError(`accessRuleLiteral: unrecognised RestrictedAccessRule: ${JSON.stringify(rule)}`);
   }
   if ("Require" in rule) {
@@ -454,7 +485,7 @@ function appendRestrictedAccessRule(out: number[], rule: RestrictedAccessRule): 
 }
 
 function appendRequireRule(out: number[], rule: RequireRule): void {
-  if (!isObject(rule)) {
+  if (!hasSingleKey(rule)) {
     throw new InvalidArgumentError(`accessRuleLiteral: unrecognised RequireRule: ${JSON.stringify(rule)}`);
   }
   if ("Require" in rule) {
@@ -504,7 +535,7 @@ function appendRuleRequirements(out: number[], requirements: RuleRequirement[], 
 }
 
 function appendRuleRequirement(out: number[], requirement: RuleRequirement): void {
-  if (!isObject(requirement)) {
+  if (!hasSingleKey(requirement)) {
     throw new InvalidArgumentError(`accessRuleLiteral: unrecognised RuleRequirement: ${JSON.stringify(requirement)}`);
   }
   if ("Resource" in requirement) {
@@ -537,6 +568,11 @@ function appendTemplateAddress(out: number[], address: string): void {
 }
 
 function appendNonFungibleAddress(out: number[], address: NonFungibleAddress): void {
+  if (!isObject(address)) {
+    throw new InvalidArgumentError(
+      `nonFungibleAddressLiteral: expected NonFungibleAddress object, got ${JSON.stringify(address)}`,
+    );
+  }
   appendHead(out, MAJOR_TAG, BigInt(TAG_NON_FUNGIBLE_ADDRESS));
   appendHead(out, MAJOR_ARRAY, 2n);
   appendObjectKey(out, TAG_RESOURCE_ADDRESS, address.resource_address, "resource_");
@@ -559,6 +595,9 @@ function appendObjectKey(out: number[], tag: number, address: string, prefix: st
 
 /** Strip an optional address prefix and decode the 32-byte `ObjectKey` body. */
 function objectKeyBytes(address: string, prefix: string): Uint8Array {
+  if (typeof address !== "string") {
+    throw new InvalidArgumentError(`expected "${prefix}" address string, got ${JSON.stringify(address)}`);
+  }
   if (!address.startsWith(prefix)) {
     const underscoreIdx = address.indexOf("_");
     if (underscoreIdx !== -1) {
@@ -582,6 +621,11 @@ function objectKeyBytes(address: string, prefix: string): Uint8Array {
  * `U256` = 0, `String` = 1, `Uint32` = 2, `Uint64` = 3.
  */
 function appendNonFungibleId(out: number[], id: NonFungibleId): void {
+  if (!hasSingleKey(id)) {
+    throw new InvalidArgumentError(
+      `nonFungibleAddressLiteral: unrecognised NonFungibleId variant: ${JSON.stringify(id)}`,
+    );
+  }
   appendHead(out, MAJOR_ARRAY, 2n);
   if ("U256" in id) {
     appendHead(out, MAJOR_UINT, 0n);
