@@ -101,6 +101,19 @@ describe("iterVaultIdsInState", () => {
     expect(Array.from(iterVaultIdsInState("hello"))).toEqual([]);
     expect(Array.from(iterVaultIdsInState(undefined))).toEqual([]);
   });
+
+  it("normalizes uppercase hex payloads, deduplicates across case, and skips non-hex or cyclic nodes", () => {
+    const upperA = "AA".repeat(32);
+    const invalidHex = "zz".repeat(32);
+    const cyclic: Record<string, unknown> = {
+      first: taggedBytes(VAULT_ID_TAG, upperA),
+      second: taggedBytes(VAULT_ID_TAG, VAULT_A_HEX),
+      invalid: taggedBytes(VAULT_ID_TAG, invalidHex),
+    };
+    cyclic.self = cyclic;
+
+    expect(Array.from(iterVaultIdsInState(cyclic))).toEqual([`vault_${VAULT_A_HEX}`]);
+  });
 });
 
 describe("getVaultIdsForAccount", () => {

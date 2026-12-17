@@ -5,7 +5,7 @@ import { transactionBody } from "@tari-project/ootle-ts-bindings";
 import * as sr25519 from "@scure/sr25519";
 import { generateKeypair, generateOotleAddress } from "@tari-project/ootle-wasm";
 import { describe, expect, it } from "vitest";
-import { SignerError } from "./errors";
+import { InvalidArgumentError, SignerError } from "./errors";
 import { ExternalKeySigner } from "./external-signer";
 import type { ExternalSignFn } from "./external-signer";
 import { toHexStr } from "./helpers/hex";
@@ -123,5 +123,54 @@ describe("ExternalKeySigner (WASM)", () => {
     expect(transactionBody(signed.transaction).body.signatures.map((s) => s.public_key)).toEqual([
       toHexStr(key.publicKey),
     ]);
+  });
+
+  it("wraps invalid Ristretto public keys and non-function sign callbacks at construction", () => {
+    const invalidPoint = new Uint8Array(32).fill(0xff);
+    expect(
+      () =>
+        new ExternalKeySigner({
+          publicKey: invalidPoint,
+          viewPublicKey: generateKeypair().public_key,
+          network: TEST_NETWORK,
+          sign: async () => new Uint8Array(64),
+        }),
+    ).toThrow(SignerError);
+
+    expect(
+      () =>
+        new ExternalKeySigner({
+          publicKey: vaultKey().publicKey,
+          viewPublicKey: generateKeypair().public_key,
+          network: TEST_NETWORK,
+          sign: undefined as unknown as ExternalSignFn,
+        }),
+    ).toThrow(InvalidArgumentError);
+  });
+
+  it("rejects non-Uint8Array return values from the sign callback and isolates the hash buffer", async () => {
+    const key = vaultKey();
+    const mutatingSigner = new ExternalKeySigner({
+      publicKey: key.publicKey,
+      viewPublicKey: generateKeypair().public_key,
+      network: TEST_NETWORK,
+      sign: async (message) => {
+        const sig = sr25519.sign(key.secretKey, message);
+        message.fill(0);
+        return sig;
+      },
+    });
+    const signed = await signTransaction([mutatingSigner], trivialUnsignedTx());
+    expect(sealTransaction(signed).length).toBeGreaterThan(0);
+
+    const badReturnSigner = new ExternalKeySigner({
+      publicKey: key.publicKey,
+      viewPublicKey: generateKeypair().public_key,
+      network: TEST_NETWORK,
+      sign: (async () => "deadbeef") as unknown as ExternalSignFn,
+    });
+    await expect(signTransaction([badReturnSigner], trivialUnsignedTx())).rejects.toThrow(
+      /External signer must return a Uint8Array signature/,
+    );
   });
 });

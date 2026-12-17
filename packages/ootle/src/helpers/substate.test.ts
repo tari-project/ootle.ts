@@ -3,7 +3,8 @@
 
 import { describe, expect, it } from "vitest";
 import { upSubstateValue } from "./substate";
-import { CryptoBridgeError } from "../errors";
+import { transactionBody, transactionSchemaVersion } from "./transaction-schema";
+import { CryptoBridgeError, InvalidArgumentError } from "../errors";
 import { SERVED_COMPONENT, SERVED_VAULT, encodeForTest } from "../test/encoded";
 import { iterVaultIdsInState } from "./vault-walker";
 
@@ -49,5 +50,20 @@ describe("upSubstateValue", () => {
 
   it("returns null for a down substate", () => {
     expect(upSubstateValue({ version: 1, state: { down: {} }, verified: true })).toBeNull();
+  });
+});
+
+describe("transaction-schema helpers", () => {
+  it("resolves V1 and V2 bodies even when an optional V2 key is undefined", () => {
+    expect(transactionBody({ V1: "body-v1", V2: undefined } as unknown as { V1: string })).toBe("body-v1");
+    expect(transactionSchemaVersion({ V1: "body-v1", V2: undefined } as unknown as { V1: string })).toBe(1);
+    expect(transactionBody({ V2: "body-v2" })).toBe("body-v2");
+    expect(transactionSchemaVersion({ V2: "body-v2" })).toBe(2);
+    expect(transactionBody(null)).toBeUndefined();
+  });
+
+  it("throws InvalidArgumentError on unrecognized or empty schema wrappers", () => {
+    expect(() => transactionBody({} as unknown as { V1: string })).toThrow(InvalidArgumentError);
+    expect(() => transactionSchemaVersion({ V3: "future" } as unknown as { V1: string })).toThrow(InvalidArgumentError);
   });
 });

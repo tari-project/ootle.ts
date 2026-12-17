@@ -5,6 +5,8 @@
 // re-exported, because the bindings package is not loadable as a Node ES module (no `"type": "module"`,
 // extensionless re-exports), so a runtime import of it breaks every Node consumer of this package.
 
+import { InvalidArgumentError } from "../errors";
+
 /** A transaction enum value: one key naming its schema (`V1`, `V2`, ...), all sharing one body type. */
 type SchemaVersioned<B> = { V1: B } | { V2: B };
 
@@ -18,10 +20,24 @@ export function transactionBody<B>(transaction: SchemaVersioned<B> | null | unde
   if (!transaction) {
     return undefined;
   }
-  return "V2" in transaction ? transaction.V2 : transaction.V1;
+  if ("V2" in transaction && transaction.V2 !== undefined) {
+    return transaction.V2;
+  }
+  if ("V1" in transaction && transaction.V1 !== undefined) {
+    return transaction.V1;
+  }
+  throw new InvalidArgumentError("Unsupported or malformed schema-versioned transaction: expected V1 or V2 variant");
 }
 
 /** The schema version of a schema-versioned transaction value. */
 export function transactionSchemaVersion(transaction: SchemaVersioned<unknown>): number {
-  return "V2" in transaction ? 2 : 1;
+  if (typeof transaction === "object" && transaction !== null) {
+    if ("V2" in transaction && transaction.V2 !== undefined) {
+      return 2;
+    }
+    if ("V1" in transaction && transaction.V1 !== undefined) {
+      return 1;
+    }
+  }
+  throw new InvalidArgumentError("Unsupported or malformed schema-versioned transaction: expected V1 or V2 variant");
 }
