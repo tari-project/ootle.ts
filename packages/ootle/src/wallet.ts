@@ -3,8 +3,8 @@
 
 import type { TransactionSignature, UnsignedTransactionV1 } from "@tari-project/ootle-ts-bindings";
 import type { Signer, SignerStealthCrypto } from "./signer";
-import { collectAuthorizers } from "./transaction";
-import { DefaultSignerNotSetError, KeyProviderNotFoundError, SignerError } from "./errors";
+import { canonicalAuthorizers, collectAuthorizers } from "./transaction";
+import { DefaultSignerNotSetError, InvalidArgumentError, KeyProviderNotFoundError, SignerError } from "./errors";
 
 /**
  * The result of authorizing a transaction: a set of signatures from one signer.
@@ -43,10 +43,29 @@ export class OotleWallet implements Signer {
    *
    * Stealth capabilities (`getViewSecret`/`addStealthSignature`) are optional methods on
    * `Signer` (see {@link Signer}); the stealth spend authorizer uses them when present.
+   *
+   * @throws {InvalidArgumentError} when `address` is empty or whitespace-only.
    */
   public registerKeyProvider(address: string, provider: Signer): this {
+    if (address.trim().length === 0) {
+      throw new InvalidArgumentError("OotleWallet.registerKeyProvider: address must be a non-empty string");
+    }
     this.keyProviders.set(address, provider);
     return this;
+  }
+
+  /**
+   * Removes a previously registered key provider for `address`.
+   * If `address` was the default signer, clears the default signer as well.
+   *
+   * @returns `true` if a provider was registered for `address`, otherwise `false`.
+   */
+  public unregisterKeyProvider(address: string): boolean {
+    const existed = this.keyProviders.delete(address);
+    if (existed && this.defaultSignerAddress === address) {
+      this.defaultSignerAddress = null;
+    }
+    return existed;
   }
 
   /**
@@ -67,7 +86,7 @@ export class OotleWallet implements Signer {
    * @throws {DefaultSignerNotSetError} when no default signer is configured.
    */
   public async getAddress(): Promise<string> {
-    if (!this.defaultSignerAddress) {
+    if (this.defaultSignerAddress === null) {
       throw new DefaultSignerNotSetError("No default signer address set. Call setDefaultSigner() first.");
     }
     return Promise.resolve(this.defaultSignerAddress);
@@ -92,7 +111,7 @@ export class OotleWallet implements Signer {
     sealPublicKey: Uint8Array,
     authorizers: Uint8Array[],
   ): Promise<TransactionSignature[]> {
-    return this.getSignerOrThrow().signTransaction(unsignedTx, sealPublicKey, authorizers);
+    return this.getSignerOrThrow().signTransaction(unsignedTx, sealPublicKey, canonicalAuthorizers(authorizers));
   }
 
   /**
@@ -157,7 +176,7 @@ export class OotleWallet implements Signer {
     authorizers: Uint8Array[],
   ): Promise<TransactionAuthorization> {
     const provider = this.requireKeyProvider(signerAddress, "explicit");
-    const signatures = await provider.signTransaction(unsignedTx, sealPublicKey, authorizers);
+    const signatures = await provider.signTransaction(unsignedTx, sealPublicKey, canonicalAuthorizers(authorizers));
     return { signerAddress, signatures };
   }
 
@@ -173,7 +192,10 @@ export class OotleWallet implements Signer {
     sealPublicKey: Uint8Array,
     authorizers?: Uint8Array[],
   ): Promise<TransactionAuthorization[]> {
-    const set = authorizers ?? (await collectAuthorizers([...this.keyProviders.values()]));
+    const set =
+      authorizers !== undefined
+        ? canonicalAuthorizers(authorizers)
+        : await collectAuthorizers([...this.keyProviders.values()]);
     return Promise.all(
       [...this.keyProviders.keys()].map((addr) => this.authorizeTransaction(addr, unsignedTx, sealPublicKey, set)),
     );
@@ -194,7 +216,7 @@ export class OotleWallet implements Signer {
   }
 
   private getSignerOrThrow(): Signer {
-    if (!this.defaultSignerAddress) {
+    if (this.defaultSignerAddress === null) {
       throw new DefaultSignerNotSetError("No default signer address set. Call setDefaultSigner() first.");
     }
     return this.requireKeyProvider(this.defaultSignerAddress, "default");

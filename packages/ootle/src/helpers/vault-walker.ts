@@ -22,10 +22,12 @@ const VAULT_ID_BINARY_TAG = 132;
 /** Length, in bytes, of an on-chain `ObjectKey` (the body of an address-like tag). */
 const OBJECT_KEY_LEN = 32;
 
+const VAULT_HEX_PATTERN = /^[0-9a-fA-F]{64}$/;
+
 /**
  * Walk the JSON-rendered `tari_bor::Value` of a component's state and yield every
  * 32-byte payload of a `Tag(VAULT_ID, Bytes(..))` node — i.e. every vault id the
- * component references. Depth-first, unique by hex payload.
+ * component references. Depth-first, unique by normalized lowercase hex payload.
  *
  * The engine emits values that don't map cleanly to JSON via a `{"@cbor": …}`
  * sentinel object; this walker handles `tag`, `map`, and `bytes` sentinels and
@@ -33,10 +35,14 @@ const OBJECT_KEY_LEN = 32;
  */
 export function* iterVaultIdsInState(value: unknown): Generator<string> {
   const seen = new Set<string>();
-  for (const hex of walkTaggedBytes(value, VAULT_ID_BINARY_TAG)) {
-    if (hex.length === OBJECT_KEY_LEN * 2 && !seen.has(hex)) {
-      seen.add(hex);
-      yield `vault_${hex}`;
+  const visited = new Set<object>();
+  for (const hex of walkTaggedBytes(value, VAULT_ID_BINARY_TAG, visited)) {
+    if (hex.length === OBJECT_KEY_LEN * 2 && VAULT_HEX_PATTERN.test(hex)) {
+      const normalized = hex.toLowerCase();
+      if (!seen.has(normalized)) {
+        seen.add(normalized);
+        yield `vault_${normalized}`;
+      }
     }
   }
 }
@@ -61,14 +67,17 @@ export async function getVaultIdsForAccount(provider: Provider, account: Compone
   return Array.from(iterVaultIdsInState(componentValue.Component.body.state));
 }
 
-function* walkTaggedBytes(value: unknown, wantTag: number): Generator<string> {
+function* walkTaggedBytes(value: unknown, wantTag: number, visited: Set<object>): Generator<string> {
+  if (value === null || typeof value !== "object") return;
+  if (visited.has(value)) return;
+  visited.add(value);
+
   if (Array.isArray(value)) {
     for (const item of value) {
-      yield* walkTaggedBytes(item, wantTag);
+      yield* walkTaggedBytes(item, wantTag, visited);
     }
     return;
   }
-  if (value === null || typeof value !== "object") return;
 
   const node = value as Record<string, unknown>;
   const sentinel = node["@cbor"];
@@ -79,14 +88,14 @@ function* walkTaggedBytes(value: unknown, wantTag: number): Generator<string> {
         const hex = bytesSentinelHex(inner);
         if (hex !== null) yield hex;
       }
-      yield* walkTaggedBytes(inner, wantTag);
+      yield* walkTaggedBytes(inner, wantTag, visited);
     } else if (sentinel === "map") {
       const entries = node.entries;
       if (Array.isArray(entries)) {
         for (const entry of entries) {
           if (Array.isArray(entry) && entry.length === 2) {
-            yield* walkTaggedBytes(entry[0], wantTag);
-            yield* walkTaggedBytes(entry[1], wantTag);
+            yield* walkTaggedBytes(entry[0], wantTag, visited);
+            yield* walkTaggedBytes(entry[1], wantTag, visited);
           }
         }
       }
@@ -97,7 +106,7 @@ function* walkTaggedBytes(value: unknown, wantTag: number): Generator<string> {
   }
 
   for (const child of Object.values(node)) {
-    yield* walkTaggedBytes(child, wantTag);
+    yield* walkTaggedBytes(child, wantTag, visited);
   }
 }
 
@@ -114,5 +123,13 @@ interface ComponentSubstateArm {
 }
 
 function isComponentSubstate(value: unknown): value is ComponentSubstateArm {
-  return typeof value === "object" && value !== null && "Component" in value;
+  if (typeof value !== "object" || value === null || !("Component" in value)) {
+    return false;
+  }
+  const component = (value as { Component: unknown }).Component;
+  if (typeof component !== "object" || component === null || !("body" in component)) {
+    return false;
+  }
+  const body = (component as { body: unknown }).body;
+  return typeof body === "object" && body !== null && "state" in body;
 }

@@ -37,4 +37,11 @@ describe("parseWorkspaceStringKey", () => {
     expect(() => parseWorkspaceStringKey("")).toThrow(/Workspace variable name cannot be empty/);
     expect(() => parseWorkspaceStringKey(".0")).toThrow(/Workspace variable name cannot be empty/);
   });
+
+  it("accepts u32::MAX offset and rejects offsets exceeding wasm32 usize::MAX or leading-zero forms", () => {
+    expect(parseWorkspaceStringKey("bucket.4294967295")).toEqual({ name: "bucket", offset: 4294967295 });
+    expect(() => parseWorkspaceStringKey("bucket.4294967296")).toThrow(/Invalid workspace key offset/);
+    expect(() => parseWorkspaceStringKey("bucket.01")).toThrow(/Invalid workspace key offset/);
+    expect(() => parseWorkspaceStringKey("bucket.-1")).toThrow(/Invalid workspace key offset/);
+  });
 });

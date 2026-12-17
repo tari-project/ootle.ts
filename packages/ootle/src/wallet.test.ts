@@ -15,7 +15,7 @@
 import { describe, expect, it } from "vitest";
 import { generateKeypair } from "@tari-project/ootle-wasm";
 import { OotleWallet } from "./wallet";
-import { DefaultSignerNotSetError, KeyProviderNotFoundError, SignerError } from "./errors";
+import { DefaultSignerNotSetError, InvalidArgumentError, KeyProviderNotFoundError, SignerError } from "./errors";
 import type { Signer } from "./signer";
 import { TEST_ACCOUNT_ADDRESS } from "./test/fixtures";
 import { FixedKeySigner, InlineEphemeralSigner } from "./test/fake-signer";
@@ -170,5 +170,40 @@ describe("OotleWallet", () => {
         authorizers: [],
       }),
     ).rejects.toThrow(SignerError);
+  });
+
+  it("rejects empty addresses in registerKeyProvider and clears default signer on unregisterKeyProvider", async () => {
+    const aliceKp = realKeypair();
+    const alice = new FixedKeySigner(aliceKp.secret, aliceKp.public);
+    const wallet = new OotleWallet();
+
+    expect(() => wallet.registerKeyProvider("", alice)).toThrow(InvalidArgumentError);
+    expect(() => wallet.registerKeyProvider("   ", alice)).toThrow(InvalidArgumentError);
+
+    wallet.registerKeyProvider(ALICE_ADDRESS, alice).setDefaultSigner(ALICE_ADDRESS);
+    expect(await wallet.getAddress()).toBe(ALICE_ADDRESS);
+
+    expect(wallet.unregisterKeyProvider(BOB_ADDRESS)).toBe(false);
+    expect(wallet.unregisterKeyProvider(ALICE_ADDRESS)).toBe(true);
+    expect(wallet.getKeyProvider(ALICE_ADDRESS)).toBeUndefined();
+    await expect(wallet.getAddress()).rejects.toThrow(DefaultSignerNotSetError);
+  });
+
+  it("canonicalizes and deduplicates explicit authorizer sets before forwarding to signers", async () => {
+    const keyLow = new Uint8Array(32).fill(0x01);
+    const keyHigh = new Uint8Array(32).fill(0x02);
+    const seenSets: Uint8Array[][] = [];
+    const spySigner: Signer = {
+      getAddress: async () => ALICE_ADDRESS,
+      getPublicKey: async () => keyLow,
+      signTransaction: async (_tx, _seal, authorizers) => {
+        seenSets.push(authorizers);
+        return [];
+      },
+    };
+    const wallet = new OotleWallet().registerKeyProvider(ALICE_ADDRESS, spySigner).setDefaultSigner(ALICE_ADDRESS);
+
+    await wallet.authorizeTransactionAll(trivialUnsignedTx(), SEAL_PK, [keyHigh, keyLow, keyHigh]);
+    expect(seenSets).toEqual([[keyLow, keyHigh]]);
   });
 });

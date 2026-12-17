@@ -3,7 +3,7 @@
 
 import type { TransactionSignature, UnsignedTransactionV1 } from "@tari-project/ootle-ts-bindings";
 import { attachTransactionSignature, generateOotleAddress, hashUnsignedTransaction } from "@tari-project/ootle-wasm";
-import { SignerError } from "./errors";
+import { InvalidArgumentError, SignerError } from "./errors";
 import { assertByteLength } from "./helpers/bytes";
 import type { Network } from "./network";
 import type { Signer } from "./signer";
@@ -54,9 +54,18 @@ export class ExternalKeySigner implements Signer {
 
   public constructor(options: ExternalKeySignerOptions) {
     this.publicKey = new Uint8Array(assertByteLength(options.publicKey, 32, "ExternalKeySigner publicKey"));
-    assertByteLength(options.viewPublicKey, 32, "ExternalKeySigner viewPublicKey");
+    const viewPublicKey = new Uint8Array(
+      assertByteLength(options.viewPublicKey, 32, "ExternalKeySigner viewPublicKey"),
+    );
+    if (typeof options.sign !== "function") {
+      throw new InvalidArgumentError("ExternalKeySigner sign must be a function");
+    }
     this.sign = options.sign;
-    this.address = generateOotleAddress(this.publicKey, options.viewPublicKey, options.network);
+    try {
+      this.address = generateOotleAddress(this.publicKey, viewPublicKey, options.network);
+    } catch (e) {
+      throw new SignerError(`Invalid ExternalKeySigner public key: ${errorMessage(e)}`, { cause: e });
+    }
   }
 
   public async getAddress(): Promise<string> {
@@ -75,12 +84,20 @@ export class ExternalKeySigner implements Signer {
     assertByteLength(sealPublicKey, 32, "ExternalKeySigner.signTransaction sealPublicKey");
     const unsignedJson = serializeUnsignedTx(unsignedTx);
     const authorizerSet = encodeAuthorizerSet(authorizers);
-    const hash = hashUnsignedTransaction(unsignedJson, sealPublicKey, authorizerSet);
+    let hash: Uint8Array;
+    try {
+      hash = hashUnsignedTransaction(unsignedJson, sealPublicKey, authorizerSet);
+    } catch (e) {
+      throw new SignerError(`Failed to hash unsigned transaction: ${errorMessage(e)}`, { cause: e });
+    }
     let signature: Uint8Array;
     try {
-      signature = await this.sign(hash);
+      signature = await this.sign(new Uint8Array(hash));
     } catch (e) {
       throw new SignerError(`External signer failed: ${errorMessage(e)}`, { cause: e });
+    }
+    if (!(signature instanceof Uint8Array)) {
+      throw new SignerError("External signer must return a Uint8Array signature");
     }
     let unsealedJson: string;
     try {
