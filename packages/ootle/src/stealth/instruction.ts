@@ -27,6 +27,7 @@ import type {
   StealthTransferStatement as StealthTransferStatementWire,
   WorkspaceOffsetId,
 } from "@tari-project/ootle-ts-bindings";
+import { InvalidArgumentError } from "../errors";
 import type { StealthTransferStatement } from "./statements";
 
 /**
@@ -76,6 +77,12 @@ export function stealthTransferInstruction(
   init: StealthTransferInstructionInit,
   resolveBucket: (name: string) => WorkspaceOffsetId,
 ): Instruction {
+  if (typeof init.resourceAddress !== "string" || init.resourceAddress.trim().length === 0) {
+    throw new InvalidArgumentError("stealthTransferInstruction: resourceAddress must be a non-empty string");
+  }
+  if (init.revealedInputBucket !== null && init.revealedInputBucket.trim().length === 0) {
+    throw new InvalidArgumentError("stealthTransferInstruction: revealedInputBucket must be null or a non-empty name");
+  }
   const revealedInputBucket = init.revealedInputBucket === null ? null : resolveBucket(init.revealedInputBucket);
   return {
     StealthTransfer: {
@@ -102,7 +109,11 @@ export function stealthTransferInstruction(
  * cast to the binding's structured type is sound.
  */
 export function statementAsWire(statement: StealthTransferStatement): StealthTransferStatementWire {
-  return { [RAW_JSON_FRAGMENT]: statement.toCompactJson() } as unknown as StealthTransferStatementWire;
+  const json = statement.toCompactJson();
+  if (typeof json !== "string" || json.trim().length === 0) {
+    throw new InvalidArgumentError("statementAsWire: statement.toCompactJson() must be non-empty");
+  }
+  return { [RAW_JSON_FRAGMENT]: json } as unknown as StealthTransferStatementWire;
 }
 
 /** The narrowed shape of the native `StealthTransfer` instruction variant. */
@@ -113,5 +124,9 @@ export type StealthTransferInstruction = Extract<Instruction, { StealthTransfer:
  * authorizer to locate the single stealth instruction it must patch.
  */
 export function isStealthTransferInstruction(instruction: Instruction): instruction is StealthTransferInstruction {
-  return typeof instruction === "object" && instruction !== null && "StealthTransfer" in instruction;
+  if (typeof instruction !== "object" || instruction === null || !("StealthTransfer" in instruction)) {
+    return false;
+  }
+  const inner: unknown = (instruction as { StealthTransfer?: unknown }).StealthTransfer;
+  return typeof inner === "object" && inner !== null && !Array.isArray(inner);
 }

@@ -5,6 +5,14 @@ import type { IndexerGetTransactionResultResponse, SubstateId } from "@tari-proj
 import { decodeExecuteResult, type TransactionOutcome } from "@tari-project/ootle";
 import type { PendingTransaction } from "@tari-project/ootle-indexer";
 
+function safeJsonStringify(value: unknown): string {
+  try {
+    return JSON.stringify(value, (_key, v: unknown) => (typeof v === "bigint" ? v.toString() : v), 2) ?? String(value);
+  } catch {
+    return String(value);
+  }
+}
+
 /**
  * Await finality and log the verdict. Throws on non-Commit / timeout, with the
  * full indexer receipt attached so script logs surface the engine-side detail.
@@ -17,7 +25,7 @@ export async function wait(label: string, pending: PendingTransaction): Promise<
     return outcome;
   } catch (err) {
     const debugReceipt = await pending.getReceipt().catch(() => null);
-    const detail = debugReceipt ? `\n  full receipt:\n${JSON.stringify(debugReceipt, null, 2)}` : "";
+    const detail = debugReceipt ? `\n  full receipt:\n${safeJsonStringify(debugReceipt)}` : "";
     const message = err instanceof Error ? err.message : String(err);
     console.log(`  finalized ${label}: ${message}`);
     throw new Error(`${label}: ${message}${detail}`, { cause: err });
@@ -42,7 +50,7 @@ export function firstNewSubstate(
 ): SubstateId | null {
   const excluded = options.exclude;
   const result = receipt.result;
-  if (result === "Pending") return null;
+  if (result === "Pending" || typeof result !== "object" || result === null) return null;
   if (!("Finalized" in result)) return null;
 
   const executionResult = result.Finalized.execution_result;
@@ -51,16 +59,22 @@ export function firstNewSubstate(
   // The indexer serves the execution result CBOR-encoded.
   const txResult = decodeExecuteResult(executionResult).finalize.result;
   let diff;
-  if (typeof txResult === "object" && "Accept" in txResult) {
+  if (typeof txResult === "object" && txResult !== null && "Accept" in txResult) {
     diff = txResult.Accept;
-  } else if (typeof txResult === "object" && "AcceptFeeRejectRest" in txResult) {
+  } else if (
+    typeof txResult === "object" &&
+    txResult !== null &&
+    "AcceptFeeRejectRest" in txResult &&
+    Array.isArray(txResult.AcceptFeeRejectRest)
+  ) {
     diff = txResult.AcceptFeeRejectRest[0];
   } else {
     return null;
   }
 
+  if (!diff || !Array.isArray(diff.up_substates)) return null;
   for (const [substateId] of diff.up_substates) {
-    if (substateId.startsWith(prefix) && !(excluded && excluded.has(substateId))) {
+    if (typeof substateId === "string" && substateId.startsWith(prefix) && !(excluded && excluded.has(substateId))) {
       return substateId;
     }
   }
