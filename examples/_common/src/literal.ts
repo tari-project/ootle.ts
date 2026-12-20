@@ -49,6 +49,28 @@ function bytesToHex(bytes: number[]): string {
   return bytes.map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+const DECIMAL_UINT_RE = /^\d+$/;
+const RESOURCE_HEX_RE = /^[0-9a-fA-F]{64}$/;
+
+function parseNonNegativeAmount(value: Amount | bigint | number): bigint {
+  if (typeof value === "bigint") {
+    return value;
+  }
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value)) {
+      throw new Error(`amount number must be a safe integer, got ${value}`);
+    }
+    return BigInt(value);
+  }
+  if (typeof value === "string") {
+    if (!DECIMAL_UINT_RE.test(value)) {
+      throw new Error(`amount string must be a non-negative base-10 integer, got ${JSON.stringify(value)}`);
+    }
+    return BigInt(value);
+  }
+  throw new Error(`unsupported amount type: ${typeof value}`);
+}
+
 /**
  * CBOR-encode an `Amount` (u128) the way the runtime's `minicbor` codec does: a plain
  * CBOR unsigned integer up to `u64::MAX`, and an RFC 8949 tag-2 unsigned bignum
@@ -56,7 +78,7 @@ function bytesToHex(bytes: number[]): string {
  * `InstructionArg::Literal`.
  */
 export function amountLiteralHex(value: Amount | bigint | number): string {
-  const n = typeof value === "bigint" ? value : BigInt(value);
+  const n = parseNonNegativeAmount(value);
   if (n < 0n) throw new Error(`amount must be non-negative, got ${n}`);
   if (n >> 128n !== 0n) throw new Error(`amount overflows u128: ${n}`);
   const out: number[] = [];
@@ -86,6 +108,9 @@ export function resourceAddressLiteralHex(address: ResourceAddress): string {
   const hex = address.startsWith("resource_") ? address.slice("resource_".length) : address;
   if (hex.length !== 64) {
     throw new Error(`resource address must be 32 bytes (64 hex chars), got ${hex.length}`);
+  }
+  if (!RESOURCE_HEX_RE.test(hex)) {
+    throw new Error(`resource address contains non-hex characters`);
   }
   const out: number[] = [0xd8, 0x83, 0x58, 0x20];
   for (let i = 0; i < 64; i += 2) {

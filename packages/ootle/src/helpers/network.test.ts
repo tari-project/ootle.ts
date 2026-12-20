@@ -6,6 +6,7 @@
 // the test alongside the code in one PR.
 
 import { describe, expect, it } from "vitest";
+import { InvalidArgumentError } from "../errors";
 import { Network } from "../network";
 import { defaultIndexerUrl } from "./network";
 
@@ -32,5 +33,11 @@ describe("defaultIndexerUrl", () => {
 
   it("throws for Igor (no default URL configured)", () => {
     expect(() => defaultIndexerUrl(Network.Igor)).toThrow(/No default indexer URL is configured for Igor/);
+  });
+
+  it("rejects unknown network values and prototype keys without interpolating Network.undefined", () => {
+    expect(() => defaultIndexerUrl(0xff as Network)).toThrow(InvalidArgumentError);
+    expect(() => defaultIndexerUrl(0xff as Network)).toThrow(/Unknown network \(255\)/);
+    expect(() => defaultIndexerUrl("toString" as unknown as Network)).toThrow(/Unknown network \(toString\)/);
   });
 });

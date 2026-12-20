@@ -25,10 +25,20 @@ import type { BalanceProofSignature, StealthInputsStatement, StealthOutputsState
  */
 export function statementJsonFor(statement: StealthInputsStatement | StealthOutputsStatement): string {
   if (isOutputsStatement(statement)) {
+    if (typeof statement.statementJson !== "string" || statement.statementJson.trim().length === 0) {
+      throw new CryptoBridgeError("outputs statement has an empty WASM statementJson", {
+        context: "statementJsonFor",
+      });
+    }
     // Already the WASM-produced canonical string; carry verbatim.
     return statement.statementJson;
   }
   if (statement.statementJson !== undefined) {
+    if (typeof statement.statementJson !== "string" || statement.statementJson.trim().length === 0) {
+      throw new CryptoBridgeError("inputs statement has an empty WASM statementJson", {
+        context: "statementJsonFor",
+      });
+    }
     return statement.statementJson;
   }
   // Revealed-only / test path: no confidential inputs, so there is no WASM string. A
@@ -46,7 +56,7 @@ export function statementJsonFor(statement: StealthInputsStatement | StealthOutp
 function isOutputsStatement(
   statement: StealthInputsStatement | StealthOutputsStatement,
 ): statement is StealthOutputsStatement {
-  return !("inputs" in statement);
+  return typeof statement === "object" && statement !== null && !("inputs" in statement);
 }
 
 /**

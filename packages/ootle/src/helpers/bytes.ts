@@ -14,6 +14,12 @@ import { InvalidArgumentError } from "../errors";
  * @throws {InvalidArgumentError} when the length does not match.
  */
 export function assertByteLength(bytes: Uint8Array, length: number, name: string): Uint8Array {
+  if (!(bytes instanceof Uint8Array)) {
+    throw new InvalidArgumentError(`${name} must be a Uint8Array`);
+  }
+  if (!Number.isSafeInteger(length) || length < 0) {
+    throw new InvalidArgumentError(`${name}: expected byte length must be a non-negative integer, got ${length}`);
+  }
   if (bytes.length !== length) {
     throw new InvalidArgumentError(`${name} must be ${length} bytes, got ${bytes.length}`);
   }

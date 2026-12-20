@@ -161,6 +161,15 @@ export class OperationCancelledError extends OotleError {
   static override readonly errorName = "OperationCancelledError";
 }
 
+function formatUnreachableValue(value: unknown): string {
+  try {
+    const serialized = JSON.stringify(value, (_key, v: unknown) => (typeof v === "bigint" ? `${v.toString()}n` : v));
+    return serialized ?? String(value);
+  } catch {
+    return String(value);
+  }
+}
+
 /**
  * Standard TypeScript exhaustiveness helper. Use at the bottom of a `switch` over
  * a discriminated union (or any branch the type system has narrowed to `never`)
@@ -168,5 +177,5 @@ export class OperationCancelledError extends OotleError {
  * an unhandled value sneaks past the type checker.
  */
 export function assertUnreachable(x: never, hint?: string): never {
-  throw new InvalidArgumentError(`assertUnreachable${hint ? ` (${hint})` : ""}: ${JSON.stringify(x)}`);
+  throw new InvalidArgumentError(`assertUnreachable${hint ? ` (${hint})` : ""}: ${formatUnreachableValue(x)}`);
 }

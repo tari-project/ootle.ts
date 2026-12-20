@@ -142,6 +142,14 @@ describe("assertUnreachable", () => {
     expect(() => assertUnreachable("oops" as never)).toThrow(InvalidArgumentError);
     expect(() => assertUnreachable("oops" as never, "while-narrowing")).toThrow(/while-narrowing.*"oops"/);
   });
+
+  it("throws InvalidArgumentError instead of TypeError for bigint and circular values", () => {
+    expect(() => assertUnreachable(42n as never)).toThrow(InvalidArgumentError);
+    expect(() => assertUnreachable({ amount: 123n } as never, "amount")).toThrow(/123n/);
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+    expect(() => assertUnreachable(circular as never, "cycle")).toThrow(InvalidArgumentError);
+  });
 });
 
 describe("OotleError.errorName", () => {

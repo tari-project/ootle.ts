@@ -16,11 +16,19 @@ const DEFAULT_INDEXER_URLS: Partial<Record<Network, string>> = {
  * @throws {InvalidArgumentError} for networks where no default URL is configured.
  */
 export function defaultIndexerUrl(network: Network): string {
-  const url = DEFAULT_INDEXER_URLS[network];
-  if (url !== undefined) return url;
+  if (Object.prototype.hasOwnProperty.call(DEFAULT_INDEXER_URLS, network)) {
+    const url = DEFAULT_INDEXER_URLS[network];
+    if (url !== undefined) return url;
+  }
+  const networkName = typeof network === "number" ? Network[network] : undefined;
+  if (typeof networkName === "string") {
+    throw new InvalidArgumentError(
+      `No default indexer URL is configured for ${networkName}. ` +
+        `Pass an explicit URL via ProviderBuilder.withUrl(...) or ` +
+        `IndexerProvider.connect({ url, network: Network.${networkName} }).`,
+    );
+  }
   throw new InvalidArgumentError(
-    `No default indexer URL is configured for ${Network[network]}. ` +
-      `Pass an explicit URL via ProviderBuilder.withUrl(...) or ` +
-      `IndexerProvider.connect({ url, network: Network.${Network[network]} }).`,
+    `Unknown network (${String(network)}). Pass a valid Network enum value and an explicit indexer URL.`,
   );
 }
