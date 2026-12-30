@@ -2,6 +2,19 @@
 
 All notable changes to `@tari-project/ootle` are documented here.
 
+## 0.24.0
+
+### Changed
+
+- Targets Tari Ootle 0.58.0 (`ootle-ts-bindings` 1.66.3, `ootle-wasm` 0.58.0, `ootle-wasm-bor` 0.58.0).
+  `indexer-client` (1.14) and `wallet_jrpc_client` (1.29) are unchanged. No API changes.
+- `sealTransaction` (via `ootle-wasm`) refuses to seal a transaction carrying an authorization signature that
+  does not verify, and the WASM signing functions refuse an all-zero secret key. Signing the same transaction
+  again with a key replaces that key's earlier signature instead of adding a second one.
+- A stealth UTXO whose `auth` has a condition tree (`Script` or `KeyAndScript`) does not count toward an
+  account's balance, even when unspent, because another party may be able to spend it. Code that totals
+  owned stealth UTXOs itself should skip them.
+
 ## 0.23.0
 
 ### Changed
